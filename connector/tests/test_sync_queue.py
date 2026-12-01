@@ -54,7 +54,11 @@ class TestDoctypeDefinition(unittest.TestCase):
         self.assertEqual(self.queue["name"], "Magento Sync Queue")
         self.assertEqual(self.queue["module"], "Connector")
         for perm in self.queue["permissions"]:
-            self.assertFalse(perm.get("create"), perm)
+            # Rows leave only through Sync now / Retry / Discard (which log),
+            # never through the standard list delete or a form edit.
+            for right in ("create", "write", "delete"):
+                self.assertFalse(perm.get(right), (right, perm))
+            self.assertEqual(perm.get("read"), 1)
 
     def test_settings_fields(self):
         sf = _fields(_load("magento_settings", "magento_settings.json"))

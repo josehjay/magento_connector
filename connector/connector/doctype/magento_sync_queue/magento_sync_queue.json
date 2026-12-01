@@ -175,12 +175,10 @@
  "owner": "Administrator",
  "permissions": [
   {
-   "delete": 1,
    "export": 1,
    "read": 1,
    "report": 1,
-   "role": "System Manager",
-   "write": 1
+   "role": "System Manager"
   }
  ],
  "sort_field": "queued_at",
