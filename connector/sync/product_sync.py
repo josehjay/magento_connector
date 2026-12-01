@@ -710,6 +710,11 @@ def remove_from_magento(item_code, magento_product_id=None, magento_sku=None, st
                 if e.status_code == 404:
                     pass  # already gone
                 elif strict and e.is_unavailable:
+                    # Keep the product off sale while the removal is retried.
+                    try:
+                        client.update_product(sku, {"status": 2})
+                    except Exception:
+                        pass
                     raise
                 else:
                     # Fall back to disabling if Magento refuses hard delete.

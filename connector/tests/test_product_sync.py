@@ -893,12 +893,30 @@ class TestStrictRemoveAndDisable(unittest.TestCase):
         mock_frappe.db.get_value.return_value = {"magento_product_id": 55, "magento_sku": "S"}
         client = mock_client_cls.return_value
         client.delete_product.side_effect = MagentoAPIError("timeout")
+        client.update_product.side_effect = MagentoAPIError("timeout")
+
+        with self.assertRaises(MagentoAPIError) as ctx:
+            remove_from_magento("ITEM-1", strict=True)
+        self.assertEqual(str(ctx.exception), "timeout")
+        mock_delete_map.assert_not_called()
+        mock_log.assert_not_called()
+
+    @patch("connector.sync.product_sync.delete_map")
+    @patch("connector.sync.product_sync.create_log")
+    @patch("connector.sync.product_sync.get_magento_product_id", return_value=55)
+    @patch("connector.sync.product_sync.MagentoClient")
+    @patch("connector.sync.product_sync.frappe")
+    def test_remove_strict_hides_product_when_delete_is_refused_with_5xx(self, mock_frappe, mock_client_cls, _id, mock_log, mock_delete_map):
+        """A deleted Item's product must not stay sellable while the removal is retried."""
+        from connector.sync.product_sync import remove_from_magento
+        mock_frappe.db.get_value.return_value = {"magento_product_id": 55, "magento_sku": "S"}
+        client = mock_client_cls.return_value
+        client.delete_product.side_effect = MagentoAPIError("server error", 503)
 
         with self.assertRaises(MagentoAPIError):
             remove_from_magento("ITEM-1", strict=True)
-        client.update_product.assert_not_called()
+        client.update_product.assert_called_once_with("S", {"status": 2})
         mock_delete_map.assert_not_called()
-        mock_log.assert_not_called()
 
     @patch("connector.sync.product_sync.delete_map")
     @patch("connector.sync.product_sync.create_log")
