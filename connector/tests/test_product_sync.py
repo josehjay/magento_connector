@@ -771,6 +771,16 @@ class TestPushFailureAndButton(unittest.TestCase):
         self.assertEqual(result["queued"], True)
         self.assertEqual(mock_enqueue.call_args.args, ("Product Push", "Item", "TEST-SKU-001"))
 
+    @patch("connector.sync.product_sync.drop_tasks")
+    @patch("connector.sync.product_sync.require_item_write")
+    @patch("connector.sync.product_sync.push_item_strict", return_value={"success": True})
+    @patch("connector.sync.product_sync._is_sync_enabled", return_value=True)
+    @patch("connector.sync.product_sync.frappe")
+    def test_button_success_clears_the_waiting_row(self, mock_frappe, _on, _push, _perm, mock_drop):
+        from connector.sync.product_sync import push_item_to_magento
+        self.assertEqual(push_item_to_magento("TEST-SKU-001"), {"success": True})
+        mock_drop.assert_called_once_with(["product:TEST-SKU-001"])
+
     @patch("connector.sync.product_sync.record_push_failure")
     @patch("connector.sync.product_sync.require_item_write")
     @patch("connector.sync.product_sync.enqueue_task")

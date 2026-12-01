@@ -770,7 +770,11 @@ def push_item_to_magento(item_code):
             "error": "Magento sync is switched off in Magento Settings.",
         }
     try:
-        return push_item_strict(item_code)
+        result = push_item_strict(item_code)
+        if (result or {}).get("success"):
+            # Magento now has this item's current data; a waiting row would only repeat it.
+            drop_tasks([product_key(item_code)])
+        return result
     except TaskNoLongerApplies as exc:
         return {"success": False, "queued": False, "error": str(exc)}
     except TaskDeferred:

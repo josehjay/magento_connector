@@ -414,7 +414,7 @@ def sync_attribute_options(item_attribute, strict=False, client=None):
 
     added, failed = [], 0
     last_error = None
-    for value in local_values:
+    for index, value in enumerate(local_values):
         if value.strip().lower() in existing_labels:
             continue
         try:
@@ -424,6 +424,13 @@ def sync_attribute_options(item_attribute, strict=False, client=None):
         except MagentoAPIError as e:
             failed += 1
             last_error = e
+            if e.is_unavailable:
+                # Magento stopped answering: the rest would only time out too.
+                failed += sum(
+                    1 for rest in local_values[index + 1:]
+                    if rest.strip().lower() not in existing_labels
+                )
+                break
             frappe.logger("connector").warning(
                 f"sync_attribute_options: failed to add option '{value}' to '{attribute_code}': {e}"
             )

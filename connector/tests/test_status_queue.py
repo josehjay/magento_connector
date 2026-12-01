@@ -171,6 +171,32 @@ class TestHandlers(unittest.TestCase):
         client.update_order_status.assert_not_called()
         client.add_order_comment.assert_not_called()
 
+    def test_already_posted_update_is_logged_and_mirrored(self, mock_frappe, mock_map, mock_log):
+        from connector.sync.status_sync import send_order_status
+        self._docstatus(mock_frappe, 1)
+        client = _client({"state": "processing", "status": "processing",
+                          "status_histories": [{"comment": "c"}]})
+
+        send_order_status(_row("Order Status"), client)
+
+        mock_map.assert_called_once_with(77, "processing")
+        mock_frappe.db.set_value.assert_any_call(
+            "Sales Order", "SO-1", "magento_order_status", "processing", update_modified=False
+        )
+        self.assertEqual(mock_log.call_args.kwargs["status"], "Success")
+        self.assertTrue(mock_log.call_args.kwargs["response_payload"]["already_sent"])
+
+    def test_already_posted_comment_on_closed_order_does_not_mirror(self, mock_frappe, mock_map, mock_log):
+        from connector.sync.status_sync import send_order_status
+        self._docstatus(mock_frappe, 1)
+        client = _client({"state": "complete", "status": "complete",
+                          "status_histories": [{"comment": "c"}]})
+
+        send_order_status(_row("Order Status"), client)
+
+        mock_map.assert_not_called()
+        self.assertEqual(mock_log.call_args.kwargs["status"], "Success")
+
     def test_status_comment_only_when_order_complete(self, mock_frappe, mock_map, *_):
         from connector.sync.status_sync import send_order_status
         for closed in ("complete", "closed", "canceled"):

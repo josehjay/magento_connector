@@ -286,6 +286,10 @@ def send_order_status(row, client):
 
     order = client.get_order(order_id) or {}
     if client.order_has_comment(order, comment):
+        # An earlier send got through (its result was never recorded).
+        if not _order_closed(order) and (order.get("status") or "").strip().lower() == "processing":
+            _mirror_status(row["reference_name"], order_id, "processing")
+        _log_success(row, {"already_sent": True, "comment": comment[:200]})
         return
 
     if _order_closed(order):

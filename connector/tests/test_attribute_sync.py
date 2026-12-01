@@ -287,6 +287,36 @@ class TestStrictAttributeOptions(unittest.TestCase):
         self.assertEqual(result["added"], ["Small"])
 
 
+@patch("connector.sync.attribute_sync.create_log")
+@patch("connector.sync.attribute_sync.upsert_map")
+@patch("connector.sync.attribute_sync.get_map")
+@patch("connector.sync.attribute_sync.frappe")
+class TestAttributeOutage(unittest.TestCase):
+
+    def test_stops_at_the_first_outage_error(self, mock_frappe, mock_get_map, mock_upsert, mock_log):
+        from connector.sync.attribute_sync import sync_attribute_options
+        _options_setup(mock_frappe, mock_get_map, ["Small", "Medium", "Large"])
+        client = MagicMock()
+        client.get_attribute_options.return_value = []
+        client.add_attribute_option.side_effect = MagentoAPIError("timeout")
+
+        with self.assertRaises(MagentoAPIError):
+            sync_attribute_options("Size", strict=True, client=client)
+        self.assertEqual(client.add_attribute_option.call_count, 1)
+
+    def test_refused_option_does_not_stop_the_others(self, mock_frappe, mock_get_map, mock_upsert, mock_log):
+        from connector.sync.attribute_sync import sync_attribute_options
+        _options_setup(mock_frappe, mock_get_map, ["Small", "Medium"])
+        client = MagicMock()
+        client.get_attribute_options.return_value = []
+        client.add_attribute_option.side_effect = [MagentoAPIError("bad", 400), None]
+
+        result = sync_attribute_options("Size", client=client)
+
+        self.assertEqual(client.add_attribute_option.call_count, 2)
+        self.assertEqual(result["added"], ["Medium"])
+
+
 class TestAttributeQueue(unittest.TestCase):
 
     @patch("connector.sync.attribute_sync.kick_worker")
