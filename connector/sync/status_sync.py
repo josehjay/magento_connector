@@ -310,18 +310,18 @@ def send_order_status(row, client):
 def send_order_comment(row, client):
     """
     Order Comment row: informational comment only. Never requests
-    "processing", which would also try to create a Magento invoice. A resend
-    checks the history first so the comment is not posted twice.
+    "processing", which would also try to create a Magento invoice. The
+    history is always read first, so a resend — including one after a worker
+    died between the POST and recording it — never posts the comment twice.
     """
     _check_source(row)
     details = row["details"]
     order_id = int(details["magento_order_id"])
     comment = details.get("comment") or ""
 
-    if row.get("last_tried_at"):
-        order = client.get_order(order_id) or {}
-        if client.order_has_comment(order, comment):
-            return
+    order = client.get_order(order_id) or {}
+    if client.order_has_comment(order, comment):
+        return
 
     client.add_order_comment(order_id, comment)
     _log_success(row, {"comment": comment[:200]})
@@ -332,12 +332,11 @@ def send_order_cancel(row, client):
     _check_source(row)
     order_id = int(row["details"]["magento_order_id"])
 
-    already_cancelled = False
-    if row.get("last_tried_at"):
-        # An earlier attempt may have gone through before it timed out.
-        order = client.get_order(order_id) or {}
-        state = (order.get("state") or order.get("status") or "").strip().lower()
-        already_cancelled = state == "canceled"
+    # An earlier attempt may have gone through before it timed out or the
+    # worker died, so look before cancelling (Magento answers false twice).
+    order = client.get_order(order_id) or {}
+    state = (order.get("state") or order.get("status") or "").strip().lower()
+    already_cancelled = state == "canceled"
 
     if not already_cancelled:
         result = client.cancel_order(order_id)

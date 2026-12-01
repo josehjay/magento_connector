@@ -203,14 +203,24 @@ class TestHandlers(unittest.TestCase):
         mock_map.assert_called_once_with(77, "processing")
         self.assertEqual(mock_log.call_args.kwargs["status"], "Success")
 
-    def test_comment_first_send_does_not_read_order(self, mock_frappe, *_):
+    def test_comment_resent_after_dead_worker_is_not_posted_twice(self, mock_frappe, *_):
+        """A worker killed after the POST leaves no last_tried_at; the history check still applies."""
         from connector.sync.status_sync import send_order_comment
         self._docstatus(mock_frappe, 2)
-        client = _client()
+        client = _client({"status_histories": [{"comment": "c"}]})
+
+        send_order_comment(_row("Order Comment", expect=2, last_tried_at=None), client)
+
+        client.get_order.assert_called_once_with(77)
+        client.add_order_comment.assert_not_called()
+
+    def test_comment_posted_when_not_in_history(self, mock_frappe, *_):
+        from connector.sync.status_sync import send_order_comment
+        self._docstatus(mock_frappe, 2)
+        client = _client({"status_histories": []})
 
         send_order_comment(_row("Order Comment", expect=2), client)
 
-        client.get_order.assert_not_called()
         client.add_order_comment.assert_called_once_with(77, "c")
 
     def test_comment_retry_skips_when_already_posted(self, mock_frappe, *_):
@@ -233,12 +243,13 @@ class TestHandlers(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertFalse(ctx.exception.is_unavailable)
 
-    def test_cancel_retry_treats_already_cancelled_order_as_done(self, mock_frappe, mock_map, mock_log):
+    def test_cancel_treats_already_cancelled_order_as_done(self, mock_frappe, mock_map, mock_log):
+        """Also after a dead worker, when no last_tried_at was recorded."""
         from connector.sync.status_sync import send_order_cancel
         self._docstatus(mock_frappe, 2)
         client = _client({"state": "canceled", "status": "canceled"})
 
-        send_order_cancel(_row("Order Cancel", comment="", expect=2, last_tried_at="2026-12-01 10:00:00"), client)
+        send_order_cancel(_row("Order Cancel", comment="", expect=2, last_tried_at=None), client)
 
         client.cancel_order.assert_not_called()
         mock_map.assert_called_once_with(77, "canceled")

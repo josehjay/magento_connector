@@ -178,6 +178,7 @@ class TestCancellationComments(unittest.TestCase):
 
         mock_frappe.db.get_value.return_value = 2
         client = MagicMock()
+        client.order_has_comment.return_value = False
         send_order_comment({
             "reference_name": "SO-1",
             "last_tried_at": None,
