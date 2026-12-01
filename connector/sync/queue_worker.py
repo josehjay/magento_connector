@@ -31,7 +31,13 @@ import frappe
 from connector.api.magento_client import MagentoAPIError, MagentoClient
 from connector.connector.doctype.magento_sync_log.magento_sync_log import create_log
 from connector.sync import sync_queue as sq
-from connector.sync.sync_queue import LOG_OPERATION, QUEUE, as_datetime, is_claim_fresh
+from connector.sync.sync_queue import (
+    CLAIM_STALE_SECONDS,
+    LOG_OPERATION,
+    QUEUE,
+    as_datetime,
+    is_claim_fresh,
+)
 from connector.utils import is_magento_sync_enabled
 
 # Kept as a module-level name: tests patch it.
@@ -59,7 +65,7 @@ MAX_ERROR_CHARS = 2000
 _ROW_FIELDS = [
     "name", "task_type", "reference_doctype", "reference_name", "details",
     "attempts", "group_key", "priority", "queued_at", "creation", "claimed_at",
-    "next_try_at", "last_tried_at", "first_failed_at", "status",
+    "next_try_at", "last_tried_at", "first_failed_at", "status", "changed_while_sending",
 ]
 
 HANDLERS = {}
@@ -133,6 +139,11 @@ def process_queue(time_budget_seconds=TIME_BUDGET_SECONDS):
             if time.monotonic() > deadline:
                 stop = True
                 break
+            # Sync may be switched off while a long run is under way: stop
+            # at once and leave every remaining row exactly as it is.
+            if not _is_sync_enabled():
+                stop = True
+                break
             if _waits_behind_earlier(row):
                 continue
 
@@ -141,11 +152,11 @@ def process_queue(time_budget_seconds=TIME_BUDGET_SECONDS):
                 if client is None:
                     return _finish(result, stock_sent)
 
-            outcome = _process_row(row, client, now, result)
+            outcome, task_type = _process_row(row["name"], client, result)
             if outcome == "outage":
                 stop = True
                 break
-            if outcome == "sent" and row["task_type"] == "Stock Push":
+            if outcome == "sent" and task_type == "Stock Push":
                 stock_sent += 1
         if stop:
             break
@@ -225,68 +236,116 @@ def _parse_details(raw):
     return value if isinstance(value, dict) else {}
 
 
-def _process_row(row, client, now, result):
-    name = row["name"]
-    row = dict(row)
-    row["details"] = _parse_details(row.get("details"))
+def _claim(name, now):
+    """
+    Take the row for this run. The claim is a conditional UPDATE, so two
+    workers can never both own a row, and the row is read back afterwards so
+    the handler sends the row as it is NOW (a hook or a person may have
+    changed or discarded it since the page was fetched). Returns the fresh
+    row, or None when it is no longer ours to send.
+    """
+    frappe.db.sql(
+        """
+        UPDATE `tabMagento Sync Queue`
+        SET claimed_at = %(now)s
+        WHERE name = %(name)s
+          AND status IN ('Queued', 'Retrying')
+          AND (claimed_at IS NULL OR claimed_at < %(stale)s)
+        """,
+        {"now": now, "name": name, "stale": now - datetime.timedelta(seconds=CLAIM_STALE_SECONDS)},
+    )
+    frappe.db.commit()
+    row = frappe.db.get_value(QUEUE, name, _ROW_FIELDS, as_dict=True)
+    if not row or as_datetime(row.get("claimed_at")) != now:
+        return None
+    return dict(row)
 
-    frappe.db.set_value(QUEUE, name, {"claimed_at": now}, update_modified=False)
+
+def _release_changed(name):
+    """A newer change arrived while this row was being sent: keep it for the next send."""
+    frappe.db.set_value(QUEUE, name, {
+        "changed_while_sending": 0,
+        "claimed_at": None,
+    }, update_modified=False)
     frappe.db.commit()
 
-    handler = HANDLERS.get(row["task_type"])
+
+def _delete_unless_changed(name):
+    """
+    Delete the row unless a newer change was written into it while sending.
+    The condition is part of the DELETE, so a hook committing at the same
+    moment is never lost. Returns True when the row was deleted.
+    """
+    frappe.db.delete(QUEUE, {"name": name, "changed_while_sending": 0})
+    frappe.db.commit()
+    if frappe.db.exists(QUEUE, name):
+        _release_changed(name)
+        return False
+    return True
+
+
+def _update_unless_changed(name, values):
+    """Write the outcome of a failed send, unless a newer change replaced the row meanwhile."""
+    frappe.db.set_value(QUEUE, {"name": name, "changed_while_sending": 0}, values, update_modified=False)
+    frappe.db.commit()
+    if frappe.db.get_value(QUEUE, name, "changed_while_sending"):
+        _release_changed(name)
+        return False
+    return True
+
+
+def _process_row(name, client, result):
+    """Claim, send and settle one row. Returns (outcome, task_type)."""
+    now = _now()
+    row = _claim(name, now)
+    if row is None:
+        return "skipped", None
+    row["details"] = _parse_details(row.get("details"))
+    task_type = row["task_type"]
+
+    handler = HANDLERS.get(task_type)
     try:
         if handler is None:
-            raise RuntimeError(f"No handler for task type {row['task_type']}")
+            raise RuntimeError(f"No handler for task type {task_type}")
         handler.send(row, client)
     except TaskNoLongerApplies as exc:
         _rollback()
-        frappe.db.delete(QUEUE, {"name": name})
-        frappe.db.commit()
-        create_log(
-            operation=LOG_OPERATION.get(row["task_type"], row["task_type"]),
-            status="Skipped",
-            doctype_name=row.get("reference_doctype"),
-            document_name=row.get("reference_name"),
-            error_message=f"Dropped from the sync queue: {exc or 'no longer applies'}",
-        )
-        result["dropped"] += 1
-        return "dropped"
+        if _delete_unless_changed(name):
+            create_log(
+                operation=LOG_OPERATION.get(task_type, task_type),
+                status="Skipped",
+                doctype_name=row.get("reference_doctype"),
+                document_name=row.get("reference_name"),
+                error_message=f"Dropped from the sync queue: {exc or 'no longer applies'}",
+            )
+            result["dropped"] += 1
+        return "dropped", task_type
     except TaskDeferred as exc:
         _rollback()
-        frappe.db.set_value(QUEUE, name, {
+        _update_unless_changed(name, {
             "next_try_at": now + datetime.timedelta(seconds=exc.seconds),
             "claimed_at": None,
-        }, update_modified=False)
-        frappe.db.commit()
-        return "deferred"
+        })
+        return "deferred", task_type
     except Exception as exc:
         _rollback()
         if isinstance(exc, MagentoAPIError) and exc.is_unavailable and confirm_outage(exc):
-            frappe.db.set_value(QUEUE, name, {
+            _update_unless_changed(name, {
                 "status": "Retrying",
                 "claimed_at": None,
                 "last_tried_at": now,
                 "last_error": _error_text(exc),
-            }, update_modified=False)
+            })
             _mark_waiting_retrying()
             result["outage"] = True
-            return "outage"
-        _reject(row, exc, now, handler)
-        result["rejected"] += 1
-        return "rejected"
+            return "outage", task_type
+        if _reject(row, exc, now, handler):
+            result["rejected"] += 1
+        return "rejected", task_type
 
-    changed = frappe.db.get_value(QUEUE, name, "changed_while_sending")
-    if changed:
-        # A newer change arrived while this one was being sent: keep the row.
-        frappe.db.set_value(QUEUE, name, {
-            "changed_while_sending": 0,
-            "claimed_at": None,
-        }, update_modified=False)
-    else:
-        frappe.db.delete(QUEUE, {"name": name})
-    frappe.db.commit()
+    _delete_unless_changed(name)
     result["sent"] += 1
-    return "sent"
+    return "sent", task_type
 
 
 def confirm_outage(exc):
@@ -309,6 +368,7 @@ def _mark_waiting_retrying():
 
 
 def _reject(row, exc, now, handler):
+    """Count a refusal against the row. Returns False when a newer change replaced it meanwhile."""
     attempts = int(row.get("attempts") or 0) + 1
     values = {
         "attempts": attempts,
@@ -324,8 +384,9 @@ def _reject(row, exc, now, handler):
     else:
         values["status"] = "Queued"
         values["next_try_at"] = now + datetime.timedelta(minutes=REJECTION_BACKOFF_MIN[attempts - 1])
-    frappe.db.set_value(QUEUE, row["name"], values, update_modified=False)
-    frappe.db.commit()
+    if not _update_unless_changed(row["name"], values):
+        # The refusal was for an older version; the newer change gets a fresh start.
+        return False
 
     if handler is not None and handler.on_rejected is not None:
         try:
@@ -335,6 +396,7 @@ def _reject(row, exc, now, handler):
                 frappe.log_error(frappe.get_traceback(), "Connector Sync Queue: rejection callback failed")
             except Exception:
                 pass
+    return True
 
 
 def _error_text(exc):
