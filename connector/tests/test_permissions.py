@@ -182,7 +182,7 @@ class TestPaymentDetailsPermission(unittest.TestCase):
 
 class TestItemPushGuards(unittest.TestCase):
 
-    @patch("connector.sync.product_sync._push_item_to_magento", return_value={"ok": True})
+    @patch("connector.sync.product_sync.push_item_strict", return_value={"ok": True})
     def test_push_button_requires_item_write(self, mock_internal):
         perm_frappe = _mock_frappe()
         perm_frappe.has_permission.side_effect = _PermissionError("no write")
@@ -192,7 +192,7 @@ class TestItemPushGuards(unittest.TestCase):
                 push_item_to_magento("TEST-SKU-001")
         mock_internal.assert_not_called()
 
-    @patch("connector.sync.product_sync._push_item_to_magento", return_value={"ok": True})
+    @patch("connector.sync.product_sync.push_item_strict", return_value={"ok": True})
     def test_push_button_calls_internal_when_permitted(self, mock_internal):
         perm_frappe = _mock_frappe()
         perm_frappe.db.exists.return_value = True
@@ -202,15 +202,16 @@ class TestItemPushGuards(unittest.TestCase):
         mock_internal.assert_called_once_with("TEST-SKU-001")
         perm_frappe.has_permission.assert_any_call("Item", "write", doc="TEST-SKU-001", throw=True)
 
-    @patch("connector.sync.product_sync.frappe")
-    def test_background_push_job_targets_unguarded_function(self, mock_frappe):
-        from connector.sync.product_sync import _enqueue_product_sync
-        _enqueue_product_sync("TEST-SKU-001", "push")
-        self.assertEqual(
-            mock_frappe.enqueue.call_args[0][0],
-            "connector.sync.product_sync._push_item_to_magento",
-        )
-
+    @patch("connector.sync.product_sync.require_item_write")
+    @patch("connector.sync.product_sync.push_item_strict")
+    def test_background_push_job_targets_unguarded_function(self, mock_strict, mock_guard):
+        """The queue handler pushes through the unguarded function, never the button."""
+        import connector.sync.product_sync  # noqa: F401  (registers handlers)
+        from connector.sync.queue_worker import HANDLERS
+        client = object()
+        HANDLERS["Product Push"].send({"reference_name": "TEST-SKU-001"}, client)
+        mock_strict.assert_called_once_with("TEST-SKU-001", client)
+        mock_guard.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

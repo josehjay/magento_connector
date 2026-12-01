@@ -294,7 +294,7 @@ class MagentoClient:
             data={"product": payload},
         )
 
-    def update_product_global_scope(self, sku, payload):
+    def update_product_global_scope(self, sku, payload, strict=False):
         """
         PUT /rest/all/V1/products/{sku} — update attributes in the 'all' store scope.
 
@@ -302,6 +302,9 @@ class MagentoClient:
         globally when you PUT to a specific store code endpoint (e.g. /rest/default/).
         Sending the same payload to /rest/all/ ensures the change is applied across
         all store views. Price is a global attribute and does not need this.
+
+        strict=True raises MagentoAPIError on failure (the sync queue keeps the
+        row); otherwise failures are only logged.
         """
         url = f"{self.base_url}/rest/all/V1/products/{requests.utils.quote(sku, safe='')}"
         try:
@@ -311,14 +314,23 @@ class MagentoClient:
                 json={"product": payload},
                 timeout=60,
             )
-            if resp.status_code >= 400:
-                frappe.logger("connector").warning(
-                    f"Global-scope product update [{resp.status_code}] for {sku}: {resp.text[:300]}"
-                )
-        except Exception as e:
+        except requests.RequestException as e:
             frappe.logger("connector").warning(
                 f"Global-scope product update request failed for {sku}: {e}"
             )
+            if strict:
+                raise MagentoAPIError(f"Global-scope product update failed for {sku}: {e}")
+            return
+        if resp.status_code >= 400:
+            frappe.logger("connector").warning(
+                f"Global-scope product update [{resp.status_code}] for {sku}: {resp.text[:300]}"
+            )
+            if strict:
+                raise MagentoAPIError(
+                    f"Global-scope product update [{resp.status_code}] for {sku}: {resp.text[:300]}",
+                    resp.status_code,
+                    resp.text,
+                )
 
     def update_stock(self, sku, qty):
         """

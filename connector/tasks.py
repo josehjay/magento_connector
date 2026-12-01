@@ -92,37 +92,14 @@ def sync_images():
 
 
 def full_product_sync():
-    """Hourly: push Pending / Failed / unsynced ERPNext items to Magento in batches.
-
-    Skips if a full-sync chunk or retry job is already running.
-    """
+    """Hourly: queue Pending / Failed / unsynced / edited ERPNext items for Magento."""
     if not _is_magento_enabled():
         return
-
-    from connector.sync.product_sync import is_full_product_sync_running
-
-    if is_full_product_sync_running() or _is_job_running("magento_retry_failed_sync"):
-        frappe.logger("connector").info(
-            "full_product_sync: existing Magento product sync job running; skipping."
-        )
-        return
-
     try:
         from connector.sync.product_sync import full_product_sync as _sync
         _sync()
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Connector Scheduled: full_product_sync failed")
-
-
-def retry_failed_product_sync():
-    """Every 30 minutes: batch-retry Pending/Failed Magento Product Map rows."""
-    if not _is_magento_enabled():
-        return
-    try:
-        from connector.sync.product_sync import retry_failed_product_sync as _sync
-        _sync()
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Connector Scheduled: retry_failed_product_sync failed")
 
 
 def cleanup_disabled_products():

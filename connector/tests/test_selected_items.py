@@ -120,8 +120,10 @@ class TestPushPaths(unittest.TestCase):
         doc = _item(item_code="BAG-2", item_group="Bags", sync_to_magento=1, disabled=0)
         doc.item_group = "Bags"
         mock_frappe.get_doc.return_value = doc
-        from connector.sync.product_sync import _push_item_to_magento
-        _push_item_to_magento("BAG-2")
+        from connector.sync.product_sync import push_item_strict
+        from connector.sync.queue_worker import TaskNoLongerApplies
+        with self.assertRaises(TaskNoLongerApplies):
+            push_item_strict("BAG-2")
         mock_client.assert_not_called()
 
     @patch("connector.sync.product_sync._enqueue_product_sync")
@@ -159,27 +161,26 @@ class TestPushPaths(unittest.TestCase):
         self.assertEqual(kwargs["filters"]["item_group"], ["in", ["Bags", "Books"]])
         self.assertIn(["item_code", "in", ["BAG-1"]], kwargs["or_filters"])
 
+    @patch("connector.sync.product_sync.kick_worker")
+    @patch("connector.sync.product_sync.enqueue_scheduled_bulk")
     @patch("connector.sync.product_sync.frappe")
-    def test_retry_drops_unpicked_items(self, mock_frappe, _e):
+    def test_full_sync_skips_unpicked_items_in_selected_only_groups(self, mock_frappe, mock_bulk, _kick, _e):
         mock_frappe.get_single.return_value = MIXED
         captured = {}
 
         def get_all(doctype, **kwargs):
-            if doctype == "Magento Product Map":
-                if (kwargs.get("filters") or {}).get("sync_status") == "Failed":
-                    return [{"item_code": "BAG-2", "retry_count": 1, "last_failed_at": None}]
-                return []
-            if doctype == "Item":
+            if doctype == "Item" and "or_filters" in kwargs:
                 captured.update(kwargs)
-                return []  # BAG-2 is not picked → filtered out by the query
+                return [{"item_code": "BAG-1", "modified": None, "magento_last_synced_on": None,
+                         "has_variants": 0, "variant_of": None}]
             return []
         mock_frappe.get_all.side_effect = get_all
 
-        from connector.sync.product_sync import retry_failed_product_sync
-        retry_failed_product_sync()
+        from connector.sync.product_sync import full_product_sync
+        full_product_sync()
 
         self.assertIn(["item_code", "in", ["BAG-1"]], captured["or_filters"])
-        mock_frappe.enqueue.assert_not_called()
+        self.assertEqual([e[0] for e in mock_bulk.call_args.args[2]], ["BAG-1"])
 
 
 class TestRebuildEligibility(unittest.TestCase):
