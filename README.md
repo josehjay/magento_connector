@@ -13,14 +13,14 @@ Each integration module can be independently enabled or disabled from **Connecto
 
 | Data | Direction | Trigger |
 |------|-----------|---------|
-| Products (name, price, description, status, weight) | ERPNext → Magento | Real-time on Item save + hourly batch catch-up + every-30-min Pending/Failed map check |
-| Product disables | ERPNext → Magento | Disable Magento immediately; remove Magento product within ~30 minutes |
+| Products (name, price, description, status, weight) | ERPNext → Magento | Real-time on Item save + hourly catch-up |
+| Product disables | ERPNext → Magento | Real-time on Item save; leftovers re-checked every 30 minutes |
 | Product deletes | ERPNext → Magento | Real-time on Item trash (ERPNext is source of truth) |
-| Inventory (sum of all warehouses) | ERPNext → Magento | Every 15 minutes |
+| Inventory (available qty in the chosen warehouses) | ERPNext → Magento | Changed items every 15 minutes |
 | Base product image URL | Magento → ERPNext (`item_image`) | Every 30 minutes |
 | Orders (new + updated) | Magento → ERPNext (Draft SO) | Every 10 minutes |
 | Customers + Shipping Addresses | Magento → ERPNext | During order sync |
-| Order status (submit/cancel) | ERPNext → Magento | Real-time on SO submit/cancel |
+| Order status + comments (SO / DN / SI submit and cancel) | ERPNext → Magento | Real-time on submit/cancel |
 | Order status changes (complete/cancel) | Magento → ERPNext | Every 10 minutes |
 
 ### ERPNext Site Sync
@@ -30,6 +30,8 @@ Each integration module can be independently enabled or disabled from **Connecto
 | Products (item_code, name, description, group, price, UOM, weight) | Local ERPNext → Remote ERPNext | Real-time on Item save + hourly catch-up |
 
 > **Note:** ERPNext site sync currently supports push only. Pull from remote sites can be added in a future release.
+
+Every ERPNext → Magento change above goes through the **Magento Sync Queue**, so nothing is lost while Magento is down. See [Sync queue](#sync-queue).
 
 ---
 
@@ -186,8 +188,8 @@ Go to **Connector Settings** in the desk search bar:
 - The item is automatically pushed to Magento on save
 - Use the **Magento → Push to Magento** button for manual push
 - Deleting an Item in ERPNext deletes (or disables) it in Magento and clears the map
-- Disabling an Item skips all further sync; Magento is disabled immediately, then removed on the next 30-minute cleanup
-- Catch-up runs **hourly in batches** (Pending / Failed / unsynced). Every **30 minutes** the Magento Product Map is re-checked for Pending and Failed rows
+- Disabling an Item skips all further sync and removes the Magento product
+- Catch-up runs **hourly** and queues every Pending / Failed / unsynced / edited item that is not already waiting in the queue
 - Open **Connector** in the desk sidebar for **Magento Product Map**, settings, and sync logs
 
 ### Products (ERPNext Sites)
@@ -198,13 +200,15 @@ Go to **Connector Settings** in the desk search bar:
 
 ### Inventory
 - Update stock via ERPNext Stock Entry, Purchase Receipt, etc. as normal
-- Magento stock is automatically updated every 15 minutes
+- Every 15 minutes, items whose available quantity changed are queued; the quantity is read again when the change is sent, so Magento always gets the current figure
 
 ### Orders
 - New Magento orders appear in ERPNext as **Draft Sales Orders** every 10 minutes
 - Review and submit them manually in ERPNext
 - Submitting the Sales Order notifies Magento the order is "processing"
 - Cancelling the Sales Order cancels it in Magento
+- Delivery Notes and Sales Invoices add comments to the Magento order history
+- An order Magento already completed, closed or cancelled is never moved back to "processing"; it only gets the comment
 
 ### Images
 - Manage product images and categories in Magento Admin
@@ -212,9 +216,50 @@ Go to **Connector Settings** in the desk search bar:
 
 ---
 
+## Sync queue
+
+Every change the connector sends to Magento (products, prices, stock, attribute values, order updates, product removals) is written to the **Magento Sync Queue** first and sent from there. Open it from the **Connector** workspace, or **Magento Settings → Products → Open Sync Queue**.
+
+A change leaves the queue only when Magento has accepted it, when it no longer applies (for example the Item was deleted), or when someone discards it.
+
+### What the states mean
+
+| State | Meaning | What happens next |
+|---|---|---|
+| **Queued** | Waiting to be sent | Sent within a few minutes |
+| **Retrying** | Magento could not be reached | Sent automatically as soon as Magento answers again |
+| **On Hold** | Magento was unreachable for longer than the automatic retry window | Waits until someone presses **Sync now** |
+| **Needs Attention** | Magento answered and refused the change three times (for example a bad attribute value) | Fix the cause, then **Retry** — or **Discard** |
+
+Only one row is kept per item for products, stock and attributes: saving an item five times during an outage leaves one change in the queue, carrying the latest data. Order updates are all kept and sent in the order they happened.
+
+### While Magento is down
+
+- The connector notices on the first failed send and stops sending. It then checks Magento with one small request after 5, 10, 20 and 40 minutes, then every hour.
+- **Magento Settings** shows a notice such as "Magento unreachable since 14:05."
+- Changes keep being retried automatically for the **Automatic retry window (hours)** set in **Magento Settings → Sync Queue** (default **24**).
+- After that they go **On Hold**. System Managers get one desk notification. Press **Sync now** (queue list or Magento Settings) once Magento is back.
+
+### Buttons
+
+- **Sync now** — checks Magento first. If it still does not answer, nothing changes and you are told why. Otherwise every Retrying, On Hold and Needs Attention change is sent again.
+- **Retry** (select rows) — send those rows again.
+- **Discard** (select rows) — remove them. An order update is then gone for good. A product, stock or attribute change comes back at the next catch-up if the item still differs from Magento.
+
+All three are System Manager only.
+
+### Deploying this version
+
+1. `bench --site <site> migrate` — creates the Magento Sync Queue doctype and the new Magento Settings fields.
+2. `bench restart` — loads the new 5-minute queue worker schedule.
+3. On the first hourly catch-up, every product that is Pending or Failed in the Magento Product Map gets a queue row, including items that stopped retrying under the old 10-attempt limit.
+
+---
+
 ## Monitoring
 
-- **Connector** workspace (desk sidebar) — Magento Product Map, Magento Settings, sync logs
+- **Connector** workspace (desk sidebar) — Magento Product Map, Magento Settings, Magento Sync Queue, sync logs
+- **Magento Sync Queue** — every change still waiting for Magento, with its state and last error
 - **Magento Sync Log** — operation history (Success logs omit bulky payloads by default)
 - **Sync Log Cleanup** (Magento Settings) — retention defaults: Success 7 days, all statuses 30 days; daily job at 02:30; **Maintenance → Clean Sync Logs Now**
 - **Remote Site Product Map** — per-item per-site sync status and last sync time
@@ -239,6 +284,7 @@ connector/
 │   │       ├── connector_settings/ ← enable/disable integration modules
 │   │       ├── magento_settings/   ← Magento credentials + config
 │   │       ├── magento_sync_log/   ← audit log for all sync ops
+│   │       ├── magento_sync_queue/ ← changes waiting to be sent to Magento
 │   │       ├── magento_product_map/ ← item ↔ Magento product ID
 │   │       ├── magento_order_map/  ← Magento order ↔ Sales Order
 │   │       ├── remote_erpnext_site/ ← remote ERPNext site credentials
@@ -247,6 +293,9 @@ connector/
 │   │   ├── magento_client.py       ← Magento 2 HTTP client
 │   │   └── erpnext_client.py       ← Remote ERPNext HTTP client
 │   ├── sync/
+│   │   ├── sync_queue.py           ← queue rows, outage state, hold rule
+│   │   ├── queue_worker.py         ← sends queue rows, outage vs refusal
+│   │   ├── queue_actions.py        ← Sync now / Retry / Discard
 │   │   ├── product_sync.py         ← ERPNext → Magento products
 │   │   ├── inventory_sync.py       ← ERPNext → Magento stock
 │   │   ├── order_sync.py           ← Magento → ERPNext orders
@@ -267,6 +316,12 @@ connector/
 
 ```bash
 bench run-tests --app connector
+```
+
+The unit tests mock Frappe, so they also run without a bench:
+
+```bash
+python -m pytest connector/tests -q
 ```
 
 ---
