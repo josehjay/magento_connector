@@ -291,20 +291,34 @@ def retry_window_hours():
     return hours if hours >= 1 else DEFAULT_RETRY_HOURS
 
 
+def _single_datetime(field):
+    """
+    A Datetime field of Magento Settings, or None when empty. Frappe casts an
+    empty Datetime on a Single to datetime(1, 1, 1), which must not read as
+    "Magento has been down since year 1".
+    """
+    value = as_datetime(frappe.db.get_single_value(SETTINGS, field))
+    if not value or value.year < 1900:
+        return None
+    return value
+
+
 def get_outage():
-    since = as_datetime(frappe.db.get_single_value(SETTINGS, "magento_down_since"))
+    since = _single_datetime("magento_down_since")
     if not since:
         return None
     return {
         "since": since,
         "reason": frappe.db.get_single_value(SETTINGS, "magento_down_reason") or "unreachable",
-        "last_check_at": as_datetime(frappe.db.get_single_value(SETTINGS, "magento_last_check_at")),
+        "last_check_at": _single_datetime("magento_last_check_at"),
         "check_count": _int(frappe.db.get_single_value(SETTINGS, "magento_check_count")),
     }
 
 
 def _set(field, value):
-    frappe.db.set_single_value(SETTINGS, field, value)
+    # update_modified=False: these writes must not make an open Magento
+    # Settings form fail with "Document has been modified" on save.
+    frappe.db.set_single_value(SETTINGS, field, value, update_modified=False)
 
 
 def mark_down(reason, now=None):

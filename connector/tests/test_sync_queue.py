@@ -343,6 +343,52 @@ class TestOutageState(unittest.TestCase):
         self.assertTrue(check_due(outage(9, T + m(300)), T + m(360)))
 
 
+class TestEmptyDatetimeSentinel(unittest.TestCase):
+    """Frappe reads an empty Datetime on a Single as datetime(1, 1, 1), not None."""
+
+    SENTINEL = datetime.datetime(1, 1, 1, 0, 0)
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_empty_down_since_is_no_outage(self, mock_frappe):
+        from connector.sync.sync_queue import get_outage
+        _frappe(mock_frappe, settings={"magento_down_since": self.SENTINEL,
+                                       "magento_last_check_at": self.SENTINEL})
+        self.assertIsNone(get_outage())
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_kick_runs_when_down_since_is_sentinel(self, mock_frappe):
+        from connector.sync.sync_queue import kick_worker
+        _frappe(mock_frappe, settings={"magento_down_since": self.SENTINEL})
+        kick_worker()
+        mock_frappe.enqueue.assert_called_once()
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_mark_down_records_real_start_over_sentinel(self, mock_frappe):
+        from connector.sync.sync_queue import mark_down
+        _frappe(mock_frappe, settings={"magento_down_since": self.SENTINEL})
+        mark_down("unreachable", now=T)
+        writes = {c.args[1]: c.args[2] for c in mock_frappe.db.set_single_value.call_args_list}
+        self.assertEqual(writes["magento_down_since"], T)
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_sentinel_last_check_falls_back_to_since(self, mock_frappe):
+        from connector.sync.sync_queue import get_outage
+        _frappe(mock_frappe, settings={"magento_down_since": T, "magento_last_check_at": self.SENTINEL})
+        self.assertIsNone(get_outage()["last_check_at"])
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_state_writes_do_not_touch_settings_modified(self, mock_frappe):
+        from connector.sync.sync_queue import clear_down, mark_down, record_failed_check
+        _frappe(mock_frappe)
+        mark_down("unreachable", now=T)
+        record_failed_check(now=T)
+        clear_down()
+        calls = mock_frappe.db.set_single_value.call_args_list
+        self.assertTrue(calls)
+        for c in calls:
+            self.assertIs(c.kwargs.get("update_modified"), False, c)
+
+
 class TestHoldRule(unittest.TestCase):
 
     ROWS = [
@@ -394,7 +440,7 @@ class TestHoldRule(unittest.TestCase):
         from connector.sync.sync_queue import apply_hold
         state = {"queue_retry_hours": 24, "queue_hold_notified": 0}
         _frappe(mock_frappe, settings=state)
-        mock_frappe.db.set_single_value.side_effect = lambda _dt, f, v: state.__setitem__(f, v)
+        mock_frappe.db.set_single_value.side_effect = lambda _dt, f, v, **_k: state.__setitem__(f, v)
         mock_frappe.get_all.return_value = self.ROWS
         mock_frappe.db.count.return_value = 5
 
