@@ -15,11 +15,35 @@ MEDIA_BASE_URL_LAST_KEY = "connector:magento_media_base_url:last"
 
 
 class MagentoAPIError(Exception):
-    """Raised when Magento returns a non-2xx response."""
-    def __init__(self, message, status_code=None, response_body=None):
+    """
+    Raised when a Magento call fails.
+
+    `is_unavailable` separates "Magento is not answering properly, try later"
+    (no response, 5xx, 429, refused credentials, connection not configured)
+    from "Magento answered and refused this change" (other 4xx). The sync
+    queue retries the first kind through an outage and counts the second
+    kind against the row.
+    """
+    def __init__(self, message, status_code=None, response_body=None, not_configured=False):
         super().__init__(message)
         self.status_code = status_code
         self.response_body = response_body
+        self.not_configured = bool(not_configured)
+
+    @property
+    def unavailable_reason(self):
+        if self.not_configured:
+            return "not_configured"
+        code = self.status_code
+        if code in (401, 403):
+            return "credentials"
+        if code is None or code == 429 or code >= 500:
+            return "unreachable"
+        return ""
+
+    @property
+    def is_unavailable(self):
+        return bool(self.unavailable_reason)
 
 
 class MagentoClient:
@@ -43,7 +67,8 @@ class MagentoClient:
             self._token = self._normalize_access_token(raw_token)
             if not self._token:
                 raise MagentoAPIError(
-                    "Integration token mode is enabled, but no token is configured in Magento Settings."
+                    "Integration token mode is enabled, but no token is configured in Magento Settings.",
+                    not_configured=True,
                 )
         else:
             self._token = self._get_or_refresh_admin_token(settings)
@@ -78,12 +103,13 @@ class MagentoClient:
         """
         normalized = (url or "").strip().rstrip("/")
         if not normalized:
-            raise MagentoAPIError("Magento URL is not configured.")
+            raise MagentoAPIError("Magento URL is not configured.", not_configured=True)
 
         parsed = urlparse(normalized)
         if not parsed.scheme or not parsed.netloc:
             raise MagentoAPIError(
-                "Magento URL must be an absolute URL, for example: https://store.example.com"
+                "Magento URL must be an absolute URL, for example: https://store.example.com",
+                not_configured=True,
             )
 
         path = (parsed.path or "").rstrip("/")
@@ -116,14 +142,17 @@ class MagentoClient:
                 return cached
 
         url = f"{self.base_url}/rest/V1/integration/admin/token"
-        resp = requests.post(
-            url,
-            json={
-                "username": settings.admin_username,
-                "password": settings.get_password("admin_password"),
-            },
-            timeout=30,
-        )
+        try:
+            resp = requests.post(
+                url,
+                json={
+                    "username": settings.admin_username,
+                    "password": settings.get_password("admin_password"),
+                },
+                timeout=30,
+            )
+        except requests.RequestException as e:
+            raise MagentoAPIError(f"Could not reach Magento to obtain an admin token: {e}")
         if resp.status_code != 200:
             raise MagentoAPIError(
                 f"Failed to obtain admin token: {resp.text}",
@@ -142,7 +171,10 @@ class MagentoClient:
     # HTTP helpers
     # ------------------------------------------------------------------
 
-    def _request(self, method, endpoint, data=None, params=None, timeout=None, prefer_global=False):
+    def _request(
+        self, method, endpoint, data=None, params=None, timeout=None,
+        prefer_global=False, retry_on_error=True,
+    ):
         """
         Execute an HTTP request with retry on rate-limit (429) and timeouts.
 
@@ -156,6 +188,10 @@ class MagentoClient:
         `prefer_global=True` tries /rest/V1 before /rest/{store}/V1 — for
         resources that are not store-scoped (attribute sets, EAV metadata),
         so a wrong store code cannot hide them.
+
+        `retry_on_error=False` makes one attempt per base on a timeout or
+        connection error. Used for writes that are not safe to repeat (order
+        comments): a timeout after Magento saved would otherwise post twice.
         """
         req_timeout = timeout or (10, 45)  # (connect_timeout, read_timeout)
         last_error = None
@@ -191,10 +227,11 @@ class MagentoClient:
                         break
                     return resp.json() if resp.text else {}
                 except requests.RequestException as e:
-                    if attempt == self.MAX_RETRIES:
+                    if attempt == self.MAX_RETRIES or not retry_on_error:
                         last_error = MagentoAPIError(
-                            f"Request failed after {self.MAX_RETRIES} attempts via {api_base}: {e}"
+                            f"Request failed after {attempt} attempt(s) via {api_base}: {e}"
                         )
+                        break
                     else:
                         time.sleep(self.RETRY_BACKOFF ** attempt)
                         continue
@@ -216,8 +253,21 @@ class MagentoClient:
             "GET", endpoint, params=params, timeout=timeout, prefer_global=prefer_global
         )
 
-    def post(self, endpoint, data=None):
-        return self._request("POST", endpoint, data=data)
+    def post(self, endpoint, data=None, retry_on_error=True):
+        return self._request("POST", endpoint, data=data, retry_on_error=retry_on_error)
+
+    def ping(self):
+        """
+        One cheap read (the Catalog check Test Connection uses) to see whether
+        Magento answers. Raises MagentoAPIError when it does not.
+        """
+        self._request(
+            "GET",
+            "/products",
+            params={"searchCriteria[pageSize]": 1},
+            timeout=(5, 10),
+            retry_on_error=False,
+        )
 
     def put(self, endpoint, data=None):
         return self._request("PUT", endpoint, data=data)
@@ -468,6 +518,7 @@ class MagentoClient:
                     "comment":        comment,
                     "notifyCustomer": False,
                 },
+                retry_on_error=False,
             )
             logger.info(
                 f"update_order_status: custom endpoint succeeded for "
@@ -475,19 +526,17 @@ class MagentoClient:
             )
             return result
         except MagentoAPIError as exc:
-            if exc.status_code == 404:
-                logger.warning(
-                    f"update_order_status: custom endpoint not found (HTTP 404) for "
-                    f"order {order_id}. Is the Kitabu_ErpNextConnector Magento module "
-                    f"deployed and the 'order_status' ACL resource granted to the "
-                    f"integration token? Falling back to informational comment."
-                )
-            else:
-                logger.warning(
-                    f"update_order_status: custom endpoint failed for order {order_id} "
-                    f"(HTTP {exc.status_code}): {exc}. "
-                    f"Falling back to informational comment."
-                )
+            # Only a missing endpoint falls back. Any other failure may have
+            # saved the comment already (timeout, 5xx after commit), so posting
+            # it again through the comments endpoint would duplicate it.
+            if exc.status_code != 404:
+                raise
+            logger.warning(
+                f"update_order_status: custom endpoint not found (HTTP 404) for "
+                f"order {order_id}. Is the Kitabu_ErpNextConnector Magento module "
+                f"deployed and the 'order_status' ACL resource granted to the "
+                f"integration token? Falling back to informational comment."
+            )
 
         # ── Fallback: standard comments endpoint (no status change) ────────
         logger.info(
@@ -505,6 +554,7 @@ class MagentoClient:
                     # rejects any status not already in the order's history.
                 }
             },
+            retry_on_error=False,
         )
 
     def add_order_comment(self, order_id, comment, notify_customer=False):
@@ -521,7 +571,19 @@ class MagentoClient:
                     "is_visible_on_front":  0,
                 }
             },
+            retry_on_error=False,
         )
+
+    @staticmethod
+    def order_has_comment(order, comment):
+        """True when the Magento order's history already holds this exact comment."""
+        wanted = (comment or "").strip()
+        if not wanted:
+            return False
+        for entry in (order or {}).get("status_histories") or []:
+            if ((entry or {}).get("comment") or "").strip() == wanted:
+                return True
+        return False
 
     def _invoiceable_items_from_order(self, order):
         """
@@ -639,7 +701,7 @@ class MagentoClient:
 
     def cancel_order(self, order_id):
         """POST /V1/orders/{id}/cancel"""
-        return self.post(f"/orders/{order_id}/cancel")
+        return self.post(f"/orders/{order_id}/cancel", retry_on_error=False)
 
     def get_order(self, order_id):
         """GET /V1/orders/{id} — returns full order dict including items."""
