@@ -297,22 +297,25 @@ class TestRegistrationAndWrapper(unittest.TestCase):
             self.assertIn(task_type, HANDLERS)
             self.assertIsNotNone(HANDLERS[task_type].on_rejected)
 
-    @patch("connector.sync.status_sync.create_log")
-    @patch("connector.sync.status_sync.MagentoClient")
-    @patch("connector.sync.status_sync.frappe")
-    def test_push_processing_comment_wrapper_never_raises(self, mock_frappe, mock_client_cls, mock_log):
-        from connector.sync.status_sync import _push_processing_comment
-        mock_client_cls.return_value.get_order.side_effect = MagentoAPIError("down")
+    @patch("connector.sync.status_sync.enqueue_task")
+    def test_old_job_targets_queue_rows(self, mock_enqueue):
+        """RQ jobs queued before the deploy still name these; they now add queue rows."""
+        from connector.sync import status_sync as ss
+        ss._push_processing_comment("SO-1", 77, "processing note")
+        ss._push_order_comment("SO-1", 77, "plain note")
+        ss.cancel_magento_order("SO-1", 77)
 
-        _push_processing_comment("SO-1", 77, "c")
-
-        self.assertEqual(mock_log.call_args.kwargs["status"], "Failed")
-
-    def test_old_job_functions_are_gone(self):
-        import connector.sync.status_sync as ss
-        self.assertFalse(hasattr(ss, "cancel_magento_order"))
-        self.assertFalse(hasattr(ss, "_push_order_comment"))
-
+        calls = [(c.args, c.kwargs["details"]) for c in mock_enqueue.call_args_list]
+        self.assertEqual([c[0] for c in calls], [
+            ("Order Status", "Sales Order", "SO-1"),
+            ("Order Comment", "Sales Order", "SO-1"),
+            ("Order Cancel", "Sales Order", "SO-1"),
+        ])
+        for _args, details in calls:
+            self.assertEqual(details["magento_order_id"], 77)
+            self.assertIsNone(details["expect_docstatus"])
+        self.assertEqual(calls[0][1]["comment"], "processing note")
+        self.assertEqual(mock_enqueue.call_args_list[0].kwargs["group_key"], "77")
 
 if __name__ == "__main__":
     unittest.main()

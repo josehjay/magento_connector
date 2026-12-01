@@ -128,6 +128,15 @@ def full_product_sync():
         frappe.log_error(frappe.get_traceback(), "Connector Scheduled: full_product_sync failed")
 
 
+def retry_failed_product_sync():
+    """
+    Legacy scheduler target (remove one release after the sync-queue deploy).
+    Retries now live on the Magento Sync Queue; a job queued before the
+    deploy finds nothing to do.
+    """
+    return None
+
+
 def cleanup_disabled_products():
     """Every 30 minutes: remove Magento products for Items disabled in ERPNext."""
     if not _is_magento_enabled():

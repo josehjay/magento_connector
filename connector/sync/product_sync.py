@@ -1210,6 +1210,30 @@ def _send_product_remove(row, client):
     )
 
 
+# ---------------------------------------------------------------------------
+# Legacy job targets (remove one release after the sync-queue deploy)
+# ---------------------------------------------------------------------------
+# RQ jobs queued before the deploy still name these functions. They now only
+# hand the work to the sync queue, so nothing queued at deploy time is lost.
+
+def _push_item_to_magento(item_code):
+    _enqueue_product_sync(item_code, mode="push")
+
+
+def _run_batch_product_sync(item_codes, time_budget_seconds=None):
+    for item_code in item_codes or []:
+        _enqueue_product_sync(item_code, mode="push")
+
+
+def _run_batch_disabled_cleanup(item_codes):
+    for item_code in item_codes or []:
+        _enqueue_product_sync(item_code, mode="disable")
+
+
+def run_full_product_sync_chunk(chunk_no=0):
+    full_product_sync()
+
+
 register_handler("Product Push", _send_product_push, _on_product_push_rejected)
 register_handler("Product Disable", _send_product_disable)
 register_handler("Product Remove", _send_product_remove)

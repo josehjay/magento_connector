@@ -1020,10 +1020,39 @@ class TestScheduledSeeding(unittest.TestCase):
 
     def test_removed_scheduling_code_is_gone(self):
         import connector.sync.product_sync as ps
-        for name in ("retry_failed_product_sync", "run_full_product_sync_chunk", "_run_batch_product_sync",
-                     "is_full_product_sync_running", "_rotate_from_cursor", "_handle_push_failure",
-                     "_backoff_minutes", "MAX_RETRIES", "_run_batch_disabled_cleanup", "_enqueue_product_job"):
+        for name in ("retry_failed_product_sync", "is_full_product_sync_running", "_rotate_from_cursor",
+                     "_handle_push_failure", "_backoff_minutes", "MAX_RETRIES", "_enqueue_product_job"):
             self.assertFalse(hasattr(ps, name), name)
+
+
+class TestLegacyJobTargets(unittest.TestCase):
+    """RQ jobs queued before the deploy still name the old functions; they must queue rows, not fail."""
+
+    @patch("connector.sync.product_sync._enqueue_product_sync")
+    def test_old_single_push_job_queues_a_push(self, mock_enqueue):
+        from connector.sync.product_sync import _push_item_to_magento
+        _push_item_to_magento("ITEM-1")
+        mock_enqueue.assert_called_once_with("ITEM-1", mode="push")
+
+    @patch("connector.sync.product_sync._enqueue_product_sync")
+    def test_old_batch_jobs_queue_rows(self, mock_enqueue):
+        from connector.sync.product_sync import _run_batch_disabled_cleanup, _run_batch_product_sync
+        _run_batch_product_sync(["A", "B"], time_budget_seconds=780)
+        _run_batch_disabled_cleanup(["C"])
+        self.assertEqual(
+            [(c.args, c.kwargs) for c in mock_enqueue.call_args_list],
+            [(("A",), {"mode": "push"}), (("B",), {"mode": "push"}), (("C",), {"mode": "disable"})],
+        )
+
+    @patch("connector.sync.product_sync.full_product_sync")
+    def test_old_chunk_job_runs_the_catch_up(self, mock_full):
+        from connector.sync.product_sync import run_full_product_sync_chunk
+        run_full_product_sync_chunk(chunk_no=3)
+        mock_full.assert_called_once_with()
+
+    def test_old_scheduler_task_is_a_no_op(self):
+        from connector.tasks import retry_failed_product_sync
+        self.assertIsNone(retry_failed_product_sync())
 
 
 if __name__ == "__main__":

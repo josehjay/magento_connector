@@ -27,7 +27,7 @@ is confirmed.  The ERPNext connector never auto-completes.
 import json
 
 import frappe
-from connector.api.magento_client import MagentoClient, MagentoAPIError
+from connector.api.magento_client import MagentoAPIError
 from connector.connector.doctype.magento_sync_log.magento_sync_log import create_log
 from connector.sync.queue_worker import TaskNoLongerApplies, register_handler
 from connector.sync.sync_queue import QUEUE, enqueue_task, is_claim_fresh
@@ -352,28 +352,39 @@ register_handler("Order Comment", send_order_comment, _log_status_failure)
 register_handler("Order Cancel", send_order_cancel, _log_status_failure)
 
 
-def _push_processing_comment(sales_order, magento_order_id, comment):
-    """
-    Send one "processing" update now, outside the queue (kept for callers
-    that want an immediate push). Never raises; failures are logged.
-    """
-    row = {
-        "name": None,
-        "reference_name": sales_order,
-        "last_tried_at": None,
-        "details": {
-            "magento_order_id": int(magento_order_id),
+# ── Legacy job targets (remove one release after the sync-queue deploy) ──
+# RQ jobs queued before the deploy still name these functions. They now only
+# add a queue row, so an order update queued at deploy time is not lost. The
+# source document is unknown here, so the row skips the docstatus check.
+
+
+def _queue_legacy(task_type, sales_order, magento_order_id, comment):
+    magento_order_id = int(magento_order_id)
+    enqueue_task(
+        task_type,
+        "Sales Order",
+        sales_order,
+        group_key=str(magento_order_id),
+        details={
+            "magento_order_id": magento_order_id,
             "comment": comment,
             "source_doctype": "Sales Order",
             "source_name": sales_order,
             "expect_docstatus": None,
         },
-    }
-    try:
-        send_order_status(row, MagentoClient())
-    except Exception as exc:
-        frappe.log_error(frappe.get_traceback(), f"Magento Status Sync Error: {sales_order}")
-        _log_status_failure(row, exc)
+    )
+
+
+def _push_processing_comment(sales_order, magento_order_id, comment):
+    _queue_legacy("Order Status", sales_order, magento_order_id, comment)
+
+
+def _push_order_comment(sales_order, magento_order_id, comment):
+    _queue_legacy("Order Comment", sales_order, magento_order_id, comment)
+
+
+def cancel_magento_order(sales_order, magento_order_id):
+    _queue_legacy("Order Cancel", sales_order, magento_order_id, "")
 
 
 # Kept for backwards compatibility
