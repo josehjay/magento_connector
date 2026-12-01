@@ -265,6 +265,72 @@ class TestEnqueue(unittest.TestCase):
         mock_frappe.db.delete.assert_called_once_with(QUEUE, {"name": ["in", ["idle", "stale"]]})
 
 
+class TestMinorFollowUps(unittest.TestCase):
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_row_added_during_outage_starts_retrying(self, mock_frappe):
+        from connector.sync.sync_queue import enqueue_task
+        _frappe(mock_frappe, settings={"magento_down_since": T})
+        doc = mock_frappe.new_doc.return_value
+
+        enqueue_task("Order Comment", "Sales Order", "SO-1", group_key="77", kick=False)
+
+        self.assertEqual(doc.status, "Retrying")
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_replace_during_outage_resets_to_retrying(self, mock_frappe):
+        from connector.sync.sync_queue import enqueue_task
+        _frappe(mock_frappe, settings={"magento_down_since": T}, existing={"name": "r", "claimed_at": None})
+
+        enqueue_task("Product Push", "Item", "ITEM-1", replace_key="product:ITEM-1", kick=False)
+
+        self.assertEqual(mock_frappe.db.set_value.call_args.args[2]["status"], "Retrying")
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_bulk_rows_during_outage_start_retrying(self, mock_frappe):
+        from connector.sync.sync_queue import enqueue_scheduled_bulk
+        _frappe(mock_frappe, settings={"magento_down_since": T})
+        mock_frappe.get_all.return_value = []
+        doc = mock_frappe.new_doc.return_value
+
+        enqueue_scheduled_bulk("Stock Push", "Item", [("A", "stock:A", False)])
+
+        self.assertEqual(doc.status, "Retrying")
+
+    @patch("connector.sync.sync_queue.is_worker_running", return_value=True)
+    @patch("connector.sync.sync_queue.frappe")
+    def test_kick_skipped_when_worker_already_running(self, mock_frappe, _running):
+        from connector.sync.sync_queue import kick_worker
+        _frappe(mock_frappe)
+        kick_worker()
+        mock_frappe.enqueue.assert_not_called()
+
+    def test_long_keys_fit_the_column_and_stay_distinct(self):
+        from connector.sync.sync_queue import queue_key
+        short = "product:ITEM-1"
+        self.assertEqual(queue_key(short), short)
+        a = queue_key("product:" + "X" * 200)
+        b = queue_key("product:" + "X" * 199 + "Y")
+        self.assertLessEqual(len(a), 140)
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, queue_key("product:" + "X" * 200))
+        self.assertIsNone(queue_key(None))
+
+    @patch("connector.sync.sync_queue.frappe")
+    def test_enqueue_and_drop_use_the_shortened_key(self, mock_frappe):
+        from connector.sync.sync_queue import drop_tasks, enqueue_task, queue_key
+        _frappe(mock_frappe)
+        long_key = "product:" + "X" * 200
+        doc = mock_frappe.new_doc.return_value
+
+        enqueue_task("Product Push", "Item", "X", replace_key=long_key, kick=False)
+        self.assertEqual(doc.replace_key, queue_key(long_key))
+
+        mock_frappe.get_all.return_value = []
+        drop_tasks([long_key])
+        self.assertEqual(mock_frappe.get_all.call_args.kwargs["filters"]["replace_key"], ["in", [queue_key(long_key)]])
+
+
 class TestOutageState(unittest.TestCase):
 
     def _writes(self, mock_frappe):

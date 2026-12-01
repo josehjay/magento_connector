@@ -15,6 +15,7 @@ Design: docs/superpowers/specs/2026-12-01-magento-sync-queue-design.md
 """
 
 import datetime
+import hashlib
 import json
 
 import frappe
@@ -46,6 +47,9 @@ DEFAULT_RETRY_HOURS = 24
 CHECK_INTERVALS_MIN = (5, 10, 20, 40, 60)
 
 BULK_LOOKUP_CHUNK = 500
+
+# replace_key is a Data(140) column; longer keys keep a readable prefix plus a hash.
+MAX_KEY_LENGTH = 140
 
 # Magento Sync Log "operation" is a fixed Select; each task type logs under
 # the operation the connector already used for that kind of change.
@@ -99,6 +103,22 @@ def is_claim_fresh(claimed_at, now=None):
     return ((now or _now()) - claimed).total_seconds() < CLAIM_STALE_SECONDS
 
 
+def queue_key(key):
+    """A replace key that fits the column; long keys stay distinct via a SHA-1 suffix."""
+    if not key:
+        return None
+    key = str(key)
+    if len(key) <= MAX_KEY_LENGTH:
+        return key
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+    return f"{key[:MAX_KEY_LENGTH - len(digest) - 1]}#{digest}"
+
+
+def _initial_status():
+    """Rows added while Magento is known to be down start as Retrying."""
+    return "Retrying" if get_outage() else "Queued"
+
+
 def _priority(task_type, scheduled, is_template):
     if task_type in ORDER_TASKS:
         return PRIORITY_ORDER
@@ -145,6 +165,8 @@ def enqueue_task(
     now = _now()
     payload = json.dumps(details or {}, default=str)
     priority = _priority(task_type, scheduled, is_template)
+    replace_key = queue_key(replace_key)
+    status = _initial_status()
 
     if replace_key:
         existing = frappe.db.get_value(
@@ -159,7 +181,7 @@ def enqueue_task(
                 "reference_name": reference_name,
                 "details": payload,
                 "priority": priority,
-                "status": "Queued",
+                "status": status,
                 "attempts": 0,
                 "next_try_at": None,
                 "first_failed_at": None,
@@ -178,7 +200,7 @@ def enqueue_task(
     name = _insert_row(
         task_type, reference_doctype, reference_name,
         replace_key=replace_key, group_key=group_key,
-        details=payload, priority=priority, now=now,
+        details=payload, priority=priority, now=now, status=status,
     )
     if kick:
         kick_worker()
@@ -186,7 +208,7 @@ def enqueue_task(
 
 
 def _insert_row(task_type, reference_doctype, reference_name, *, replace_key, group_key,
-                details, priority, now):
+                details, priority, now, status="Queued"):
     doc = frappe.new_doc(QUEUE)
     doc.task_type = task_type
     doc.reference_doctype = reference_doctype or ""
@@ -195,7 +217,7 @@ def _insert_row(task_type, reference_doctype, reference_name, *, replace_key, gr
     doc.group_key = str(group_key) if group_key not in (None, "") else ""
     doc.details = details
     doc.priority = priority
-    doc.status = "Queued"
+    doc.status = status
     doc.attempts = 0
     doc.queued_at = now
     doc.insert(ignore_permissions=True)
@@ -208,7 +230,7 @@ def enqueue_scheduled_bulk(task_type, reference_doctype, entries):
     (reference_name, replace_key, is_template). Keys that already have a row,
     in any state, are left alone. Returns the number of rows added.
     """
-    entries = [e for e in (entries or []) if e and e[1]]
+    entries = [(e[0], queue_key(e[1]), e[2]) for e in (entries or []) if e and e[1]]
     if not entries:
         return 0
 
@@ -221,6 +243,7 @@ def enqueue_scheduled_bulk(task_type, reference_doctype, entries):
         )
 
     now = _now()
+    status = _initial_status()
     added = 0
     seen = set()
     for reference_name, replace_key, is_template in entries:
@@ -230,7 +253,7 @@ def enqueue_scheduled_bulk(task_type, reference_doctype, entries):
         _insert_row(
             task_type, reference_doctype, reference_name,
             replace_key=replace_key, group_key=None, details="{}",
-            priority=_priority(task_type, True, is_template), now=now,
+            priority=_priority(task_type, True, is_template), now=now, status=status,
         )
         added += 1
     if added:
@@ -240,7 +263,7 @@ def enqueue_scheduled_bulk(task_type, reference_doctype, entries):
 
 def drop_tasks(replace_keys):
     """Delete waiting rows with these keys. Rows being sent are left alone."""
-    keys = [k for k in (replace_keys or []) if k]
+    keys = [queue_key(k) for k in (replace_keys or []) if k]
     if not keys:
         return 0
     now = _now()
@@ -259,7 +282,7 @@ def drop_tasks(replace_keys):
 
 def kick_worker():
     """Start the worker after the current transaction commits (not while Magento is down)."""
-    if get_outage():
+    if get_outage() or is_worker_running():
         return
     try:
         frappe.enqueue(
