@@ -26,6 +26,14 @@ class MagentoSettings(Document):
             self.magento_url = _validate_secure_url(self.magento_url, "Magento URL")
         self._validate_item_groups()
         self._validate_selected_items()
+        self._validate_queue_retry_hours()
+
+    def _validate_queue_retry_hours(self):
+        hours = self.get("queue_retry_hours")
+        if hours in (None, ""):
+            return
+        if int(hours) < 1:
+            frappe.throw("Automatic retry window must be at least 1 hour.")
 
     def _validate_selected_items(self):
         """

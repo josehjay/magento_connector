@@ -36,7 +36,15 @@
   "sync_log_retention_days",
   "success_log_retention_days",
   "column_break_logging",
-  "store_success_payloads"
+  "store_success_payloads",
+  "queue_section",
+  "queue_retry_hours",
+  "column_break_queue",
+  "magento_down_since",
+  "magento_down_reason",
+  "magento_last_check_at",
+  "magento_check_count",
+  "queue_hold_notified"
  ],
  "fields": [
   {
@@ -237,6 +245,58 @@
    "fieldtype": "Check",
    "label": "Store Payloads on Success",
    "description": "When unchecked (recommended), Success logs only store operation summary — not request/response bodies. Failed logs always keep truncated payloads for debugging."
+  },
+  {
+   "fieldname": "queue_section",
+   "fieldtype": "Section Break",
+   "label": "Sync Queue",
+   "description": "Changes to Magento wait in the Magento Sync Queue until Magento accepts them."
+  },
+  {
+   "fieldname": "queue_retry_hours",
+   "fieldtype": "Int",
+   "label": "Automatic retry window (hours)",
+   "default": "24",
+   "description": "How long changes are retried automatically while Magento is unreachable. After this they wait for Sync now."
+  },
+  {
+   "fieldname": "column_break_queue",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "magento_down_since",
+   "fieldtype": "Datetime",
+   "label": "Magento Down Since",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "magento_down_reason",
+   "fieldtype": "Data",
+   "label": "Magento Down Reason",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "magento_last_check_at",
+   "fieldtype": "Datetime",
+   "label": "Magento Last Check At",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "magento_check_count",
+   "fieldtype": "Int",
+   "label": "Magento Check Count",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "queue_hold_notified",
+   "fieldtype": "Check",
+   "label": "Queue Hold Notified",
+   "hidden": 1,
+   "read_only": 1
   }
  ],
  "issingle": 1,

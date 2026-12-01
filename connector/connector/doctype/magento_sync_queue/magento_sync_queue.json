@@ -1,0 +1,190 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "hash",
+ "creation": "2026-12-01 00:00:00.000000",
+ "description": "Changes waiting to be sent to Magento. Rows are removed once Magento accepts them.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "task_type",
+  "status",
+  "reference_doctype",
+  "reference_name",
+  "column_break_1",
+  "queued_at",
+  "attempts",
+  "next_try_at",
+  "first_failed_at",
+  "last_tried_at",
+  "error_section",
+  "last_error",
+  "details_section",
+  "details",
+  "replace_key",
+  "group_key",
+  "priority",
+  "claimed_at",
+  "changed_while_sending"
+ ],
+ "fields": [
+  {
+   "fieldname": "task_type",
+   "fieldtype": "Select",
+   "label": "Task Type",
+   "options": "Product Push\nProduct Disable\nProduct Remove\nStock Push\nAttribute Values\nOrder Status\nOrder Comment\nOrder Cancel",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "options": "Queued\nRetrying\nOn Hold\nNeeds Attention",
+   "default": "Queued",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "reference_doctype",
+   "fieldtype": "Data",
+   "label": "Document Type",
+   "read_only": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "reference_name",
+   "fieldtype": "Data",
+   "label": "Document",
+   "read_only": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "queued_at",
+   "fieldtype": "Datetime",
+   "label": "Queued At",
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "attempts",
+   "fieldtype": "Int",
+   "label": "Refused Attempts",
+   "in_list_view": 1,
+   "read_only": 1,
+   "description": "How many times Magento answered and refused this change. Outages are not counted."
+  },
+  {
+   "fieldname": "next_try_at",
+   "fieldtype": "Datetime",
+   "label": "Next Try",
+   "search_index": 1,
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "first_failed_at",
+   "fieldtype": "Datetime",
+   "label": "First Failed At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_tried_at",
+   "fieldtype": "Datetime",
+   "label": "Last Tried At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "error_section",
+   "fieldtype": "Section Break",
+   "label": "Last Error"
+  },
+  {
+   "fieldname": "last_error",
+   "fieldtype": "Small Text",
+   "label": "Last Error",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "details_section",
+   "fieldtype": "Section Break",
+   "label": "Details",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "details",
+   "fieldtype": "Code",
+   "label": "Details",
+   "options": "JSON",
+   "read_only": 1
+  },
+  {
+   "fieldname": "replace_key",
+   "fieldtype": "Data",
+   "label": "Replace Key",
+   "search_index": 1,
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "group_key",
+   "fieldtype": "Data",
+   "label": "Group Key",
+   "search_index": 1,
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "priority",
+   "fieldtype": "Int",
+   "label": "Priority",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "claimed_at",
+   "fieldtype": "Datetime",
+   "label": "Claimed At",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "changed_while_sending",
+   "fieldtype": "Check",
+   "label": "Changed While Sending",
+   "hidden": 1,
+   "read_only": 1
+  }
+ ],
+ "in_create": 1,
+ "links": [],
+ "modified": "2026-12-01 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Connector",
+ "name": "Magento Sync Queue",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "delete": 1,
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  }
+ ],
+ "sort_field": "queued_at",
+ "sort_order": "ASC",
+ "title_field": "reference_name",
+ "track_changes": 0
+}
