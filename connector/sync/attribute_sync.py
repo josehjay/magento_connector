@@ -28,6 +28,8 @@ from connector.connector.doctype.magento_attribute_mapping.magento_attribute_map
     upsert_map,
 )
 from connector.connector.doctype.magento_sync_log.magento_sync_log import create_log
+from connector.sync.queue_worker import TaskNoLongerApplies, register_handler
+from connector.sync.sync_queue import enqueue_scheduled_bulk, enqueue_task, kick_worker
 from connector.utils import is_magento_enabled, is_magento_sync_enabled
 
 # Magento EAV attribute codes: must start with a letter, only [a-z0-9_], max 30 chars.
@@ -359,11 +361,21 @@ def create_attribute_in_magento(item_attribute):
 # Push new values as Magento options (additive-only, safe to automate)
 # ---------------------------------------------------------------------------
 
-def sync_attribute_options(item_attribute):
+def attribute_key(item_attribute):
+    """Queue replace key for an attribute's option sync."""
+    return f"attribute:{item_attribute}"
+
+
+def sync_attribute_options(item_attribute, strict=False, client=None):
     """
     For an already-mapped Item Attribute, push any ERPNext values that Magento
     doesn't have yet as new attribute options. Never touches, edits, or
     removes an existing Magento option or attribute.
+
+    strict=True (queue handler): after the map and log are written, a failed
+    read or any failed option raises, so the queue row is kept and retried
+    (options already added are skipped next time). The desk buttons call it
+    with strict=False and get the result dict.
     """
     mapping = get_map(item_attribute)
     if not mapping or not mapping.get("magento_attribute_code"):
@@ -381,7 +393,7 @@ def sync_attribute_options(item_attribute):
         return {"added": [], "skipped_existing": 0, "failed": 0}
 
     try:
-        client = MagentoClient()
+        client = client or MagentoClient()
         existing_options = client.get_attribute_options(attribute_code)
     except Exception as e:
         upsert_map(item_attribute, attribute_code, status="Failed", sync_error=str(e)[:500])
@@ -390,6 +402,8 @@ def sync_attribute_options(item_attribute):
             doctype_name="Item Attribute", document_name=item_attribute,
             magento_id=attribute_code, error_message=str(e),
         )
+        if strict:
+            raise
         return {"added": [], "skipped_existing": 0, "failed": len(local_values), "error": str(e)}
 
     existing_labels = {
@@ -399,6 +413,7 @@ def sync_attribute_options(item_attribute):
     }
 
     added, failed = [], 0
+    last_error = None
     for value in local_values:
         if value.strip().lower() in existing_labels:
             continue
@@ -408,6 +423,7 @@ def sync_attribute_options(item_attribute):
             existing_labels.add(value.strip().lower())
         except MagentoAPIError as e:
             failed += 1
+            last_error = e
             frappe.logger("connector").warning(
                 f"sync_attribute_options: failed to add option '{value}' to '{attribute_code}': {e}"
             )
@@ -429,6 +445,9 @@ def sync_attribute_options(item_attribute):
             response_payload={"added": added, "failed": failed},
         )
 
+    if strict and last_error is not None:
+        raise last_error
+
     return {
         "added": added,
         "skipped_existing": len(local_values) - len(added) - failed,
@@ -446,9 +465,9 @@ def sync_attribute_options_now(item_attribute):
 
 def sync_all_mapped_attributes():
     """
-    Catch-up sweep: push any newly-added ERPNext values for every already
-    -mapped attribute. Never touches unmapped attributes — those require a
-    deliberate map/create action first.
+    Catch-up sweep: queue an option sync for every already-mapped attribute
+    (rows already waiting are left alone). Never touches unmapped attributes
+    — those require a deliberate map/create action first.
     """
     if not _is_sync_enabled():
         return
@@ -461,23 +480,24 @@ def sync_all_mapped_attributes():
     if not mapped:
         return
 
-    success = failed = 0
-    for item_attribute in mapped:
-        try:
-            result = sync_attribute_options(item_attribute)
-            if result.get("failed"):
-                failed += 1
-            else:
-                success += 1
-        except Exception:
-            failed += 1
-            frappe.log_error(
-                frappe.get_traceback(), f"Connector Attribute Sync Failed: {item_attribute}"
-            )
-
-    frappe.logger("connector").info(
-        f"sync_all_mapped_attributes: {success} ok, {failed} failed out of {len(mapped)}."
+    added = enqueue_scheduled_bulk(
+        "Attribute Values", "Item Attribute",
+        [(name, attribute_key(name), False) for name in mapped],
     )
+    kick_worker()
+    frappe.logger("connector").info(
+        f"sync_all_mapped_attributes: {len(mapped)} mapped attribute(s), {added} new queue row(s)."
+    )
+
+
+def send_attribute_values(row, client):
+    """Attribute Values row: add any missing options in Magento (strict)."""
+    result = sync_attribute_options(row["reference_name"], strict=True, client=client)
+    if (result or {}).get("reason") == "not_mapped":
+        raise TaskNoLongerApplies("Attribute is no longer mapped to Magento")
+
+
+register_handler("Attribute Values", send_attribute_values)
 
 
 # ---------------------------------------------------------------------------
@@ -503,14 +523,11 @@ def on_item_attribute_save(doc, method):
         if not mapping or not mapping.get("magento_attribute_code"):
             return
 
-        frappe.enqueue(
-            "connector.sync.attribute_sync.sync_attribute_options",
-            queue="default",
-            timeout=120,
-            job_id=f"magento_attribute_option_sync_{item_attribute}",
-            deduplicate=True,
-            enqueue_after_commit=True,
-            item_attribute=item_attribute,
+        enqueue_task(
+            "Attribute Values",
+            "Item Attribute",
+            item_attribute,
+            replace_key=attribute_key(item_attribute),
         )
     except Exception:
         try:

@@ -50,14 +50,22 @@ def _map(code, last_qty=None, last_on=None, sku=None):
 @patch("connector.sync.inventory_sync.create_log")
 @patch("connector.sync.inventory_sync._is_magento_enabled", return_value=True)
 class TestSyncInventoryV2(unittest.TestCase):
+    """The 15-minute job works out which items changed and queues Stock Push rows."""
 
-    def _run(self, mock_frappe, client):
+    def _run(self, mock_frappe):
         with patch("connector.sync.inventory_sync.frappe", mock_frappe), \
-             patch("connector.sync.inventory_sync.MagentoClient", return_value=client):
+             patch("connector.sync.inventory_sync.MagentoClient") as client_cls, \
+             patch("connector.sync.inventory_sync.enqueue_scheduled_bulk") as bulk, \
+             patch("connector.sync.inventory_sync.kick_worker") as kick:
             from connector.sync.inventory_sync import sync_inventory
             sync_inventory()
+        self.client_cls, self.bulk, self.kick = client_cls, bulk, kick
+        if not bulk.called:
+            return []
+        self.assertEqual(bulk.call_args.args[:2], ("Stock Push", "Item"))
+        return bulk.call_args.args[2]
 
-    def test_pushes_only_changed_never_pushed_and_stale_items(self, _enabled, _log):
+    def test_job_seeds_rows_for_changed_items_only(self, _enabled, _log):
         fresh = NOW - datetime.timedelta(hours=1)
         stale = NOW - datetime.timedelta(hours=25)
         mapped = [
@@ -74,44 +82,36 @@ class TestSyncInventoryV2(unittest.TestCase):
             {"item_code": "STALE", "available_qty": 3},
         ]
         m = _frappe_mock(mapped, items, qty_rows=qty_rows)
-        client = MagicMock()
 
-        self._run(m, client)
+        entries = self._run(m)
 
-        pushed = {c.args[0]: c.args[1] for c in client.update_stock.call_args_list}
-        self.assertEqual(pushed, {"CHANGED": 7.0, "NEVER": 2.0, "STALE": 3.0})
-        updates = {c.args[1]: c.args[2] for c in m.db.set_value.call_args_list}
-        self.assertEqual(set(updates), {"CHANGED", "NEVER", "STALE"})
-        self.assertEqual(updates["CHANGED"]["last_pushed_qty"], 7.0)
-        self.assertEqual(updates["CHANGED"]["last_stock_push_on"], NOW)
-        for c in m.db.set_value.call_args_list:
-            self.assertEqual(c.args[0], "Magento Product Map")
-            self.assertIs(c.kwargs.get("update_modified"), False)
-        m.db.commit.assert_called()
+        self.assertEqual(entries, [
+            ("CHANGED", "stock:CHANGED", False),
+            ("NEVER", "stock:NEVER", False),
+            ("STALE", "stock:STALE", False),
+        ])
+        self.client_cls.assert_not_called()
+        m.db.set_value.assert_not_called()
+        self.kick.assert_called_once()
 
-    def test_nothing_changed_does_not_even_build_a_client(self, _enabled, _log):
+    def test_job_seeds_nothing_when_unchanged(self, _enabled, _log):
         fresh = NOW - datetime.timedelta(hours=1)
         m = _frappe_mock(
             [_map("A", 4, fresh)],
             [{"name": "A", "magento_send_stock": None}],
             qty_rows=[{"item_code": "A", "available_qty": 4}],
         )
-        with patch("connector.sync.inventory_sync.frappe", m), \
-             patch("connector.sync.inventory_sync.MagentoClient") as client_cls:
-            from connector.sync.inventory_sync import sync_inventory
-            sync_inventory()
-        client_cls.assert_not_called()
+        self.assertEqual(self._run(m), [])
+        self.bulk.assert_not_called()
+        self.client_cls.assert_not_called()
 
     def test_missing_bin_counts_as_zero_and_negative_is_floored(self, _enabled, _log):
         m = _frappe_mock(
-            [_map("NOBIN", 3, NOW), _map("NEG", 1, NOW)],
-            [{"name": "NOBIN", "magento_send_stock": None}, {"name": "NEG", "magento_send_stock": None}],
+            [_map("NOBIN", 3, NOW), _map("NEG", 1, NOW), _map("ZERO", 0, NOW)],
+            [{"name": c, "magento_send_stock": None} for c in ("NOBIN", "NEG", "ZERO")],
             qty_rows=[{"item_code": "NEG", "available_qty": -4}],
         )
-        client = MagicMock()
-        self._run(m, client)
-        pushed = {c.args[0]: c.args[1] for c in client.update_stock.call_args_list}
-        self.assertEqual(pushed, {"NOBIN": 0.0, "NEG": 0.0})
+        self.assertEqual([e[0] for e in self._run(m)], ["NOBIN", "NEG"])
 
     def test_send_stock_flags_read_in_one_query_and_respected(self, _enabled, _log):
         mapped = [_map("YES"), _map("NO"), _map("BLANK"), _map("DISABLED")]
@@ -122,10 +122,8 @@ class TestSyncInventoryV2(unittest.TestCase):
             {"name": "BLANK", "magento_send_stock": ""},
         ]
         m = _frappe_mock(mapped, items, send_stock=0)
-        client = MagicMock()
-        self._run(m, client)
 
-        self.assertEqual([c.args[0] for c in client.update_stock.call_args_list], ["YES"])
+        self.assertEqual([e[0] for e in self._run(m)], ["YES"])
         m.db.get_value.assert_not_called()
         item_calls = [c for c in m.get_all.call_args_list if c.args[0] == "Item"]
         self.assertEqual(len(item_calls), 1)
@@ -137,7 +135,7 @@ class TestSyncInventoryV2(unittest.TestCase):
             [_map("A")], [{"name": "A", "magento_send_stock": None}],
             warehouses=["Stores - K", "Shop - K"],
         )
-        self._run(m, MagicMock())
+        self._run(m)
         self.assertEqual(m.db.sql.call_count, 1)
         query, params = m.db.sql.call_args.args
         self.assertIn("reserved_qty", query)
@@ -154,29 +152,10 @@ class TestSyncInventoryV2(unittest.TestCase):
 
     def test_no_warehouses_configured_uses_all_non_group(self, _enabled, _log):
         m = _frappe_mock([_map("A")], [{"name": "A", "magento_send_stock": None}])
-        self._run(m, MagicMock())
+        self._run(m)
         query = m.db.sql.call_args.args[0]
         self.assertIn("w.is_group = 0", query)
         self.assertNotIn("IN %(warehouses)s", query)
-
-    def test_failure_is_isolated_and_not_recorded_as_pushed(self, _enabled, mock_log):
-        from connector.api.magento_client import MagentoAPIError
-
-        m = _frappe_mock(
-            [_map("BAD"), _map("GOOD")],
-            [{"name": "BAD", "magento_send_stock": None}, {"name": "GOOD", "magento_send_stock": None}],
-            qty_rows=[{"item_code": "BAD", "available_qty": 1}, {"item_code": "GOOD", "available_qty": 2}],
-        )
-        client = MagicMock()
-        client.update_stock.side_effect = lambda sku, qty: (
-            (_ for _ in ()).throw(MagentoAPIError("boom", 500)) if sku == "BAD" else None
-        )
-        self._run(m, client)
-
-        self.assertEqual([c.args[1] for c in m.db.set_value.call_args_list], ["GOOD"])
-        failed_logs = [c for c in mock_log.call_args_list if c.kwargs.get("status") == "Failed"]
-        self.assertEqual(len(failed_logs), 1)
-        self.assertEqual(failed_logs[0].kwargs["document_name"], "BAD")
 
     def test_float_noise_does_not_trigger_push(self, _enabled, _log):
         from connector.sync.inventory_sync import _needs_push
@@ -188,6 +167,89 @@ class TestSyncInventoryV2(unittest.TestCase):
             self.assertFalse(_needs_push(5.0, 5.0000000001, recent, before))
             self.assertTrue(_needs_push(5.0, 0.0, recent, before))
             self.assertTrue(_needs_push(0.0, None, recent, before))
+
+
+def _stock_frappe(map_row=None, item=None, send_stock=1, qty_rows=None, warehouses=None):
+    m = MagicMock()
+    m.utils.now_datetime.return_value = NOW
+
+    def get_value(doctype, name, fields=None, as_dict=False):
+        if doctype == "Magento Product Map":
+            return map_row
+        if doctype == "Item":
+            return item
+        raise AssertionError(doctype)
+
+    m.db.get_value.side_effect = get_value
+    m.db.get_single_value.side_effect = lambda dt, f: {"send_stock_to_magento": send_stock}.get(f)
+    m.get_all.side_effect = lambda doctype, **k: list(warehouses or [])
+    m.db.sql.return_value = qty_rows or []
+    return m
+
+
+class TestSendStock(unittest.TestCase):
+
+    ROW = {"name": "r", "task_type": "Stock Push", "reference_doctype": "Item", "reference_name": "ITEM-1",
+           "details": {}}
+    MAP = {"name": "ITEM-1", "magento_sku": "SKU-1", "sync_status": "Synced"}
+    ITEM = {"disabled": 0, "magento_send_stock": None}
+
+    def _send(self, m, client):
+        with patch("connector.sync.inventory_sync.frappe", m):
+            from connector.sync.inventory_sync import send_stock
+            send_stock(self.ROW, client)
+
+    def test_send_stock_reads_quantity_at_send_time(self):
+        m = _stock_frappe(self.MAP, self.ITEM, qty_rows=[{"item_code": "ITEM-1", "available_qty": 7}])
+        client = MagicMock()
+
+        self._send(m, client)
+
+        client.update_stock.assert_called_once_with("SKU-1", 7.0)
+        args = m.db.set_value.call_args
+        self.assertEqual(args.args[:2], ("Magento Product Map", "ITEM-1"))
+        self.assertEqual(args.args[2], {"last_pushed_qty": 7.0, "last_stock_push_on": NOW})
+        self.assertIs(args.kwargs.get("update_modified"), False)
+
+    def test_send_stock_dropped_for_disabled_item(self):
+        from connector.sync.queue_worker import TaskNoLongerApplies
+        m = _stock_frappe(self.MAP, {"disabled": 1, "magento_send_stock": None})
+        client = MagicMock()
+        with self.assertRaises(TaskNoLongerApplies):
+            self._send(m, client)
+        client.update_stock.assert_not_called()
+
+    def test_send_stock_dropped_when_send_stock_off(self):
+        from connector.sync.queue_worker import TaskNoLongerApplies
+        m = _stock_frappe(self.MAP, {"disabled": 0, "magento_send_stock": "No"})
+        with self.assertRaises(TaskNoLongerApplies):
+            self._send(m, MagicMock())
+
+    def test_send_stock_dropped_when_map_not_synced(self):
+        from connector.sync.queue_worker import TaskNoLongerApplies
+        for map_row in (None, {"name": "ITEM-1", "magento_sku": "S", "sync_status": "Failed"}):
+            m = _stock_frappe(map_row, self.ITEM)
+            with self.assertRaises(TaskNoLongerApplies):
+                self._send(m, MagicMock())
+
+    def test_send_stock_lets_errors_through(self):
+        from connector.api.magento_client import MagentoAPIError
+        m = _stock_frappe(self.MAP, self.ITEM)
+        client = MagicMock()
+        client.update_stock.side_effect = MagentoAPIError("down")
+        with self.assertRaises(MagentoAPIError):
+            self._send(m, client)
+        m.db.set_value.assert_not_called()
+
+    @patch("connector.sync.inventory_sync.create_log")
+    def test_rejection_writes_failed_inventory_log(self, mock_log):
+        import connector.sync.inventory_sync  # noqa: F401
+        from connector.api.magento_client import MagentoAPIError
+        from connector.sync.queue_worker import HANDLERS
+        HANDLERS["Stock Push"].on_rejected(self.ROW, MagentoAPIError("bad sku", 400))
+        kwargs = mock_log.call_args.kwargs
+        self.assertEqual((kwargs["operation"], kwargs["status"], kwargs["document_name"]),
+                         ("Inventory Push", "Failed", "ITEM-1"))
 
 
 class TestProductMapStockFields(unittest.TestCase):
