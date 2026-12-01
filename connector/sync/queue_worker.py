@@ -66,6 +66,7 @@ _ROW_FIELDS = [
     "name", "task_type", "reference_doctype", "reference_name", "details",
     "attempts", "group_key", "priority", "queued_at", "creation", "claimed_at",
     "next_try_at", "last_tried_at", "first_failed_at", "status", "changed_while_sending",
+    "replace_key",
 ]
 
 HANDLERS = {}
@@ -115,9 +116,15 @@ def process_queue(time_budget_seconds=TIME_BUDGET_SECONDS):
         try:
             client = MagentoClient()
             client.ping()
-        except Exception as exc:
-            if isinstance(exc, MagentoAPIError) and exc.unavailable_reason:
+        except MagentoAPIError as exc:
+            if exc.is_unavailable:
                 sq.mark_down(exc.unavailable_reason, now)
+                sq.record_failed_check(now)
+                result["outage"] = True
+                return result
+            # Magento answered (just not with a 2xx): it is reachable again.
+            client = None
+        except Exception:
             sq.record_failed_check(now)
             result["outage"] = True
             return result
@@ -145,6 +152,8 @@ def process_queue(time_budget_seconds=TIME_BUDGET_SECONDS):
                 stop = True
                 break
             if _waits_behind_earlier(row):
+                continue
+            if _superseded(row):
                 continue
 
             if client is None:
@@ -210,6 +219,27 @@ def _waits_behind_earlier(row):
         "creation": ["<", row.get("creation")],
         "name": ["!=", row["name"]],
     }))
+
+
+def _superseded(row):
+    """
+    Two hooks racing can insert two rows for one item. Only the newest is
+    sent: an older duplicate is deleted without a send (handlers read live
+    ERPNext data, so the newest row carries everything that matters).
+    """
+    key = row.get("replace_key")
+    if not key:
+        return False
+    newer = frappe.db.exists(QUEUE, {
+        "replace_key": key,
+        "creation": [">", row.get("creation")],
+        "name": ["!=", row["name"]],
+    })
+    if not newer:
+        return False
+    frappe.db.delete(QUEUE, {"name": row["name"]})
+    frappe.db.commit()
+    return True
 
 
 def _build_client(result, now):

@@ -35,6 +35,7 @@ def _row(name, task_type="Product Push", **kw):
         "last_error": "",
         "status": "Queued",
         "changed_while_sending": 0,
+        "replace_key": "",
     }
     row.update(kw)
     return row
@@ -63,6 +64,8 @@ class FakeQueue:
                 if op == "not in" and value in arg:
                     return False
                 if op == "<" and not (value is not None and value < arg):
+                    return False
+                if op == ">" and not (value is not None and value > arg):
                     return False
                 if op == "!=" and value == arg:
                     return False
@@ -650,6 +653,40 @@ class TestStaleCopies(WorkerCase):
         self.qw.process_queue()
 
         self.assertEqual(seen, {"a": NOW, "b": later})
+
+
+class TestMinorFollowUps(WorkerCase):
+
+    def test_older_duplicate_for_the_same_item_is_dropped_for_the_newer(self):
+        """Two hooks racing can insert two rows for one key; only the newest is sent."""
+        send = self.handler()
+        remove = self.handler("Product Remove")
+        self.rows(
+            _row("old", replace_key="product:X", reference_name="X",
+                 creation=NOW - datetime.timedelta(minutes=10)),
+            _row("new", task_type="Product Remove", replace_key="product:X", reference_name="X",
+                 creation=NOW - datetime.timedelta(minutes=9)),
+        )
+
+        self.qw.process_queue()
+
+        send.assert_not_called()
+        remove.assert_called_once()
+        self.assertEqual(self.table.rows, {})
+        self.log.assert_not_called()
+
+    def test_check_answered_with_a_refusal_counts_as_magento_up(self):
+        send = self.handler()
+        self.sq.get_outage.return_value = {"since": NOW, "reason": "unreachable"}
+        self.sq.check_due.return_value = True
+        self.client.ping.side_effect = MagentoAPIError("not found", 404)
+        self.rows(_row("a", status="Retrying"))
+
+        self.qw.process_queue()
+
+        self.sq.clear_down.assert_called_once()
+        self.sq.record_failed_check.assert_not_called()
+        send.assert_called_once()
 
 
 class TestWiring(unittest.TestCase):
