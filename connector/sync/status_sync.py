@@ -10,14 +10,27 @@ Magento order history so the Magento admin can see what is happening.
 
   Delivery Note.on_submit  → Magento "processing" comment (goods dispatched)
   Sales Invoice.on_submit  → Magento "processing" comment (invoice raised)
+  Delivery Note / Sales Invoice on_cancel → informational comment only
+
+Every update goes through the Magento Sync Queue (connector/sync/sync_queue.py)
+as its own row; rows for one Magento order are sent in the order they were
+made. The handlers below:
+  - drop a row whose ERPNext document has since been cancelled (or the reverse);
+  - never post the same comment twice (a resend reads the order history first);
+  - never move an order Magento already completed, closed or cancelled back to
+    "processing" — such an order only gets the comment.
 
 The Magento admin marks the order "complete" manually once physical delivery
 is confirmed.  The ERPNext connector never auto-completes.
 """
 
+import json
+
 import frappe
 from connector.api.magento_client import MagentoClient, MagentoAPIError
 from connector.connector.doctype.magento_sync_log.magento_sync_log import create_log
+from connector.sync.queue_worker import TaskNoLongerApplies, register_handler
+from connector.sync.sync_queue import QUEUE, enqueue_task, is_claim_fresh
 from connector.utils import is_magento_enabled, is_magento_sync_enabled
 
 
@@ -28,6 +41,28 @@ from connector.utils import is_magento_enabled, is_magento_sync_enabled
 _is_magento_enabled = is_magento_enabled
 _is_sync_enabled = is_magento_sync_enabled
 
+# Magento order states/statuses that must never be moved back to processing.
+CLOSED_STATES = ("complete", "closed", "canceled")
+
+
+def _queue_order_task(task_type, so_name, magento_order_id, comment, source_doctype,
+                      source_name, expect_docstatus):
+    """One queue row per order update; rows for the same Magento order go out in order."""
+    magento_order_id = int(magento_order_id)
+    enqueue_task(
+        task_type,
+        "Sales Order",
+        so_name,
+        group_key=str(magento_order_id),
+        details={
+            "magento_order_id": magento_order_id,
+            "comment": comment,
+            "source_doctype": source_doctype,
+            "source_name": source_name,
+            "expect_docstatus": expect_docstatus,
+        },
+    )
+
 
 # ── Sales Order hooks ──────────────────────────────────────────────────────
 
@@ -35,63 +70,70 @@ _is_sync_enabled = is_magento_sync_enabled
 def on_sales_order_submit(doc, method):
     """
     Hook: Sales Order.on_submit
-    Confirms the order in ERPNext and notifies Magento to set status → processing.
+    Confirms the order in ERPNext and queues Magento status → processing.
     """
     logger = frappe.logger("connector")
-    logger.info(f"on_sales_order_submit: fired for {doc.name}")
-
     if not _is_sync_enabled():
         logger.info(f"on_sales_order_submit: sync disabled — skipping {doc.name}")
         return
 
     magento_order_id = doc.get("magento_order_id")
     if not magento_order_id:
-        logger.info(f"on_sales_order_submit: {doc.name} has no magento_order_id — not a Magento order, skipping")
         return
 
-    logger.info(f"on_sales_order_submit: enqueuing status push for {doc.name} (Magento #{magento_order_id})")
-
-    frappe.enqueue(
-        "connector.sync.status_sync._push_processing_comment",
-        queue="short",
-        timeout=120,
-        job_id=f"magento_so_submit_{doc.name}",
-        deduplicate=True,
-        enqueue_after_commit=True,
-        sales_order=doc.name,
-        magento_order_id=int(magento_order_id),
-        comment=f"Order confirmed in ERPNext (Sales Order {doc.name}). Now being processed.",
+    logger.info(f"on_sales_order_submit: queuing status push for {doc.name} (Magento #{magento_order_id})")
+    _queue_order_task(
+        "Order Status", doc.name, magento_order_id,
+        f"Order confirmed in ERPNext (Sales Order {doc.name}). Now being processed.",
+        "Sales Order", doc.name, 1,
     )
 
 
 def on_sales_order_cancel(doc, method):
     """
     Hook: Sales Order.on_cancel → cancel the Magento order.
+
+    A "processing" update for this Sales Order that is still waiting is
+    dropped first: sending it would create a Magento invoice right before the
+    cancel.
     """
     logger = frappe.logger("connector")
-    logger.info(f"on_sales_order_cancel: fired for {doc.name}")
-
     if not _is_sync_enabled():
         logger.info(f"on_sales_order_cancel: sync disabled — skipping {doc.name}")
         return
 
     magento_order_id = doc.get("magento_order_id")
     if not magento_order_id:
-        logger.info(f"on_sales_order_cancel: {doc.name} has no magento_order_id — skipping")
         return
 
-    logger.info(f"on_sales_order_cancel: enqueuing cancel for {doc.name} (Magento #{magento_order_id})")
-
-    frappe.enqueue(
-        "connector.sync.status_sync.cancel_magento_order",
-        queue="short",
-        timeout=120,
-        job_id=f"magento_order_cancel_{doc.name}",
-        deduplicate=True,
-        enqueue_after_commit=True,
-        sales_order=doc.name,
-        magento_order_id=int(magento_order_id),
+    _drop_waiting_submit_rows(doc.name)
+    logger.info(f"on_sales_order_cancel: queuing cancel for {doc.name} (Magento #{magento_order_id})")
+    _queue_order_task(
+        "Order Cancel", doc.name, magento_order_id, "", "Sales Order", doc.name, 2,
     )
+
+
+def _drop_waiting_submit_rows(so_name):
+    """Delete waiting Order Status rows created by this Sales Order's submit."""
+    rows = frappe.get_all(
+        QUEUE,
+        filters={"task_type": "Order Status", "reference_doctype": "Sales Order", "reference_name": so_name},
+        fields=["name", "details", "claimed_at"],
+    ) or []
+    now = frappe.utils.now_datetime()
+    names = []
+    for row in rows:
+        try:
+            details = json.loads(row.get("details") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if details.get("source_doctype") != "Sales Order" or details.get("source_name") != so_name:
+            continue
+        if is_claim_fresh(row.get("claimed_at"), now):
+            continue
+        names.append(row["name"])
+    if names:
+        frappe.db.delete(QUEUE, {"name": ["in", names]})
 
 
 # ── Delivery Note hooks ────────────────────────────────────────────────────
@@ -100,13 +142,9 @@ def on_sales_order_cancel(doc, method):
 def on_delivery_note_submit(doc, method):
     """
     Hook: Delivery Note.on_submit
-    Adds a "goods dispatched" comment to each linked Magento order.
+    Queues a "goods dispatched" comment for each linked Magento order.
     """
-    logger = frappe.logger("connector")
-    logger.info(f"on_delivery_note_submit: fired for {doc.name}")
-
     if not _is_sync_enabled():
-        logger.info(f"on_delivery_note_submit: sync disabled — skipping")
         return
 
     for so_name, magento_order_id in _magento_orders_for_dn(doc):
@@ -124,42 +162,21 @@ def on_delivery_note_submit(doc, method):
         if tracking:
             comment += f" Tracking: {tracking}."
 
-        logger.info(
-            f"on_delivery_note_submit: enqueuing comment for {so_name} (Magento #{magento_order_id})"
-        )
-
-        frappe.enqueue(
-            "connector.sync.status_sync._push_processing_comment",
-            queue="short",
-            timeout=120,
-            job_id=f"magento_dn_submit_{doc.name}_{magento_order_id}",
-            deduplicate=True,
-            enqueue_after_commit=True,
-            sales_order=so_name,
-            magento_order_id=magento_order_id,
-            comment=comment,
+        _queue_order_task(
+            "Order Status", so_name, magento_order_id, comment, "Delivery Note", doc.name, 1,
         )
 
 
 def on_delivery_note_cancel(doc, method):
-    """Hook: Delivery Note.on_cancel — adds an informational comment."""
-    logger = frappe.logger("connector")
-    logger.info(f"on_delivery_note_cancel: fired for {doc.name}")
-
+    """Hook: Delivery Note.on_cancel — queues an informational comment."""
     if not _is_sync_enabled():
         return
 
     for so_name, magento_order_id in _magento_orders_for_dn(doc):
-        frappe.enqueue(
-            "connector.sync.status_sync._push_order_comment",
-            queue="short",
-            timeout=120,
-            job_id=f"magento_dn_cancel_{doc.name}_{magento_order_id}",
-            deduplicate=True,
-            enqueue_after_commit=True,
-            sales_order=so_name,
-            magento_order_id=magento_order_id,
-            comment=f"Delivery Note {doc.name} was cancelled in ERPNext.",
+        _queue_order_task(
+            "Order Comment", so_name, magento_order_id,
+            f"Delivery Note {doc.name} was cancelled in ERPNext.",
+            "Delivery Note", doc.name, 2,
         )
 
 
@@ -167,10 +184,7 @@ def on_delivery_note_cancel(doc, method):
 
 
 def on_sales_invoice_submit(doc, method):
-    """Hook: Sales Invoice.on_submit — adds an "invoice raised" comment."""
-    logger = frappe.logger("connector")
-    logger.info(f"on_sales_invoice_submit: fired for {doc.name}")
-
+    """Hook: Sales Invoice.on_submit — queues an "invoice raised" comment."""
     if not _is_sync_enabled():
         return
 
@@ -179,210 +193,192 @@ def on_sales_invoice_submit(doc, method):
             f"Sales Invoice {doc.name} raised in ERPNext. "
             f"Amount: {doc.currency} {doc.grand_total}."
         )
-        logger.info(
-            f"on_sales_invoice_submit: enqueuing comment for {so_name} (Magento #{magento_order_id})"
-        )
-        frappe.enqueue(
-            "connector.sync.status_sync._push_processing_comment",
-            queue="short",
-            timeout=120,
-            job_id=f"magento_si_submit_{doc.name}_{magento_order_id}",
-            deduplicate=True,
-            enqueue_after_commit=True,
-            sales_order=so_name,
-            magento_order_id=magento_order_id,
-            comment=comment,
+        _queue_order_task(
+            "Order Status", so_name, magento_order_id, comment, "Sales Invoice", doc.name, 1,
         )
 
 
 def on_sales_invoice_cancel(doc, method):
-    """Hook: Sales Invoice.on_cancel — adds an informational comment."""
-    logger = frappe.logger("connector")
-    logger.info(f"on_sales_invoice_cancel: fired for {doc.name}")
-
+    """Hook: Sales Invoice.on_cancel — queues an informational comment."""
     if not _is_sync_enabled():
         return
 
     for so_name, magento_order_id in _magento_orders_for_si(doc):
-        frappe.enqueue(
-            "connector.sync.status_sync._push_order_comment",
-            queue="short",
-            timeout=120,
-            job_id=f"magento_si_cancel_{doc.name}_{magento_order_id}",
-            deduplicate=True,
-            enqueue_after_commit=True,
-            sales_order=so_name,
-            magento_order_id=magento_order_id,
-            comment=f"Sales Invoice {doc.name} was cancelled in ERPNext.",
+        _queue_order_task(
+            "Order Comment", so_name, magento_order_id,
+            f"Sales Invoice {doc.name} was cancelled in ERPNext.",
+            "Sales Invoice", doc.name, 2,
         )
 
 
-# ── Background jobs ────────────────────────────────────────────────────────
+# ── Queue handlers ─────────────────────────────────────────────────────────
+
+
+def _check_source(row):
+    """Drop the row when the ERPNext document that caused it changed state since."""
+    details = row.get("details") or {}
+    expect = details.get("expect_docstatus")
+    if expect is None:
+        return
+    doctype = details.get("source_doctype")
+    name = details.get("source_name")
+    docstatus = frappe.db.get_value(doctype, name, "docstatus") if doctype and name else None
+    if docstatus is None:
+        raise TaskNoLongerApplies(f"{doctype} {name} no longer exists")
+    if int(docstatus) != int(expect):
+        raise TaskNoLongerApplies(
+            f"{doctype} {name} was {'cancelled' if int(docstatus) == 2 else 'changed'} since"
+        )
+
+
+def _order_closed(order):
+    state = (order.get("state") or "").strip().lower()
+    status = (order.get("status") or "").strip().lower()
+    return state in CLOSED_STATES or status in CLOSED_STATES
+
+
+def _log_success(row, payload):
+    create_log(
+        operation="Status Sync",
+        status="Success",
+        doctype_name="Sales Order",
+        document_name=row.get("reference_name"),
+        magento_id=str((row.get("details") or {}).get("magento_order_id") or ""),
+        response_payload=payload,
+    )
+
+
+def _log_status_failure(row, exc):
+    details = row.get("details") or {}
+    if isinstance(exc, MagentoAPIError) and exc.status_code:
+        message = f"[HTTP {exc.status_code}] {exc}"
+    else:
+        message = str(exc)
+    create_log(
+        operation="Status Sync",
+        status="Failed",
+        doctype_name="Sales Order",
+        document_name=row.get("reference_name"),
+        magento_id=str(details.get("magento_order_id") or ""),
+        error_message=message,
+    )
+
+
+def _mirror_status(sales_order, magento_order_id, status):
+    frappe.db.set_value(
+        "Sales Order", sales_order, "magento_order_status", status,
+        update_modified=False,
+    )
+    _update_order_map_status(magento_order_id, status)
+    frappe.db.commit()
+
+
+def send_order_status(row, client):
+    """
+    Order Status row: set the Magento order to "processing" with a comment.
+    Reads the order first: an already-posted comment is not posted again, and
+    a completed / closed / cancelled order only gets the comment.
+    """
+    _check_source(row)
+    details = row["details"]
+    order_id = int(details["magento_order_id"])
+    comment = details.get("comment") or ""
+
+    order = client.get_order(order_id) or {}
+    if client.order_has_comment(order, comment):
+        return
+
+    if _order_closed(order):
+        client.add_order_comment(order_id, comment)
+        _log_success(row, {
+            "comment_only": True,
+            "magento_status": order.get("status") or order.get("state"),
+            "comment": comment[:200],
+        })
+        return
+
+    client.update_order_status(
+        order_id=order_id,
+        status="processing",
+        comment=comment,
+        notify_customer=False,
+    )
+    _mirror_status(row["reference_name"], order_id, "processing")
+    _log_success(row, {"status": "processing", "comment": comment[:200]})
+
+
+def send_order_comment(row, client):
+    """
+    Order Comment row: informational comment only. Never requests
+    "processing", which would also try to create a Magento invoice. A resend
+    checks the history first so the comment is not posted twice.
+    """
+    _check_source(row)
+    details = row["details"]
+    order_id = int(details["magento_order_id"])
+    comment = details.get("comment") or ""
+
+    if row.get("last_tried_at"):
+        order = client.get_order(order_id) or {}
+        if client.order_has_comment(order, comment):
+            return
+
+    client.add_order_comment(order_id, comment)
+    _log_success(row, {"comment": comment[:200]})
+
+
+def send_order_cancel(row, client):
+    """Order Cancel row: POST /V1/orders/{id}/cancel. Magento answering false is a refusal."""
+    _check_source(row)
+    order_id = int(row["details"]["magento_order_id"])
+
+    already_cancelled = False
+    if row.get("last_tried_at"):
+        # An earlier attempt may have gone through before it timed out.
+        order = client.get_order(order_id) or {}
+        state = (order.get("state") or order.get("status") or "").strip().lower()
+        already_cancelled = state == "canceled"
+
+    if not already_cancelled:
+        result = client.cancel_order(order_id)
+        if result is False:
+            raise MagentoAPIError(f"Magento refused to cancel order {order_id}.", status_code=409)
+
+    _mirror_status(row["reference_name"], order_id, "canceled")
+    _log_success(row, {"action": "order_cancelled"})
+
+
+register_handler("Order Status", send_order_status, _log_status_failure)
+register_handler("Order Comment", send_order_comment, _log_status_failure)
+register_handler("Order Cancel", send_order_cancel, _log_status_failure)
 
 
 def _push_processing_comment(sales_order, magento_order_id, comment):
     """
-    Add a status-history comment to the Magento order, explicitly setting
-    the status to "processing".  This is the single background job used for
-    all non-cancel ERPNext fulfilment events.
+    Send one "processing" update now, outside the queue (kept for callers
+    that want an immediate push). Never raises; failures are logged.
     """
-    logger = frappe.logger("connector")
-    logger.info(
-        f"_push_processing_comment: starting — SO={sales_order}, "
-        f"Magento order={magento_order_id}"
-    )
-
+    row = {
+        "name": None,
+        "reference_name": sales_order,
+        "last_tried_at": None,
+        "details": {
+            "magento_order_id": int(magento_order_id),
+            "comment": comment,
+            "source_doctype": "Sales Order",
+            "source_name": sales_order,
+            "expect_docstatus": None,
+        },
+    }
     try:
-        client = MagentoClient()
-
-        # update_order_status does a two-step internally:
-        #   1. POST /V1/orders  — entity patch to force state+status transition
-        #   2. POST /V1/orders/{id}/comments — add the history comment
-        result = client.update_order_status(
-            order_id=magento_order_id,
-            status="processing",
-            comment=comment,
-            notify_customer=False,
-        )
-        logger.info(
-            f"_push_processing_comment: Magento API success for order "
-            f"{magento_order_id} — comment result={result!r}"
-        )
-
-        # ── Mirror into ERPNext ───────────────────────────────────────────────
-        frappe.db.set_value(
-            "Sales Order", sales_order, "magento_order_status", "processing",
-            update_modified=False,
-        )
-        _update_order_map_status(magento_order_id, "processing")
-        frappe.db.commit()
-
-        logger.info(
-            f"_push_processing_comment: SUCCESS — {sales_order} / "
-            f"Magento {magento_order_id} → processing"
-        )
-        create_log(
-            operation="Status Sync",
-            status="Success",
-            doctype_name="Sales Order",
-            document_name=sales_order,
-            magento_id=str(magento_order_id),
-            response_payload={"status": "processing", "comment": comment[:200]},
-        )
-
-    except MagentoAPIError as exc:
-        logger.error(
-            f"_push_processing_comment: Magento API error for {sales_order} "
-            f"/ Magento {magento_order_id}: {exc} "
-            f"(HTTP {exc.status_code}) body={exc.response_body}"
-        )
-        frappe.log_error(
-            f"SO: {sales_order}\nMagento order: {magento_order_id}\n"
-            f"Comment: {comment}\n\nError: {exc}\n"
-            f"HTTP status: {exc.status_code}\nBody: {exc.response_body}",
-            "Magento Status Sync Error",
-        )
-        create_log(
-            operation="Status Sync",
-            status="Failed",
-            doctype_name="Sales Order",
-            document_name=sales_order,
-            magento_id=str(magento_order_id),
-            error_message=f"[HTTP {exc.status_code}] {exc}",
-        )
-
+        send_order_status(row, MagentoClient())
     except Exception as exc:
-        logger.error(
-            f"_push_processing_comment: unexpected error for {sales_order}: {exc}"
-        )
         frappe.log_error(frappe.get_traceback(), f"Magento Status Sync Error: {sales_order}")
-        create_log(
-            operation="Status Sync",
-            status="Failed",
-            doctype_name="Sales Order",
-            document_name=sales_order,
-            magento_id=str(magento_order_id),
-            error_message=str(exc),
-        )
+        _log_status_failure(row, exc)
 
 
 # Kept for backwards compatibility
 push_order_status_to_magento = _push_processing_comment
-
-
-def _push_order_comment(sales_order, magento_order_id, comment):
-    """
-    Informational comment only — used for Delivery Note / Sales Invoice
-    cancellations. Unlike _push_processing_comment it never requests the
-    "processing" status, which would also try to create a Magento invoice
-    (ensure_invoice_for_processing) — the opposite of a cancellation.
-    """
-    try:
-        MagentoClient().add_order_comment(magento_order_id, comment)
-        create_log(
-            operation="Status Sync",
-            status="Success",
-            doctype_name="Sales Order",
-            document_name=sales_order,
-            magento_id=str(magento_order_id),
-            response_payload={"comment": comment[:200]},
-        )
-    except Exception as exc:
-        frappe.log_error(frappe.get_traceback(), f"Magento Order Comment Error: {sales_order}")
-        create_log(
-            operation="Status Sync",
-            status="Failed",
-            doctype_name="Sales Order",
-            document_name=sales_order,
-            magento_id=str(magento_order_id),
-            error_message=str(exc),
-        )
-
-
-def cancel_magento_order(sales_order, magento_order_id):
-    """POST /V1/orders/{id}/cancel"""
-    logger = frappe.logger("connector")
-    logger.info(f"cancel_magento_order: cancelling SO={sales_order}, Magento order={magento_order_id}")
-    try:
-        client = MagentoClient()
-        client.cancel_order(magento_order_id)
-        _update_order_map_status(magento_order_id, "canceled")
-        frappe.db.set_value(
-            "Sales Order", sales_order, "magento_order_status", "canceled",
-            update_modified=False,
-        )
-        frappe.db.commit()
-
-        logger.info(f"cancel_magento_order: SUCCESS — {sales_order} / Magento {magento_order_id}")
-        create_log(
-            operation="Status Sync",
-            status="Success",
-            doctype_name="Sales Order",
-            document_name=sales_order,
-            magento_id=str(magento_order_id),
-            response_payload={"action": "order_cancelled"},
-        )
-    except MagentoAPIError as exc:
-        logger.error(
-            f"cancel_magento_order: API error for {sales_order}: {exc} "
-            f"(HTTP {exc.status_code})"
-        )
-        frappe.log_error(
-            f"SO: {sales_order}\nMagento order: {magento_order_id}\n"
-            f"Error: {exc}\nHTTP status: {exc.status_code}\nBody: {exc.response_body}",
-            "Magento Cancel Order Error",
-        )
-        create_log(
-            operation="Status Sync",
-            status="Failed",
-            doctype_name="Sales Order",
-            document_name=sales_order,
-            magento_id=str(magento_order_id),
-            error_message=f"[HTTP {exc.status_code}] {exc}",
-        )
-    except Exception as exc:
-        logger.error(f"cancel_magento_order: unexpected error for {sales_order}: {exc}")
-        frappe.log_error(frappe.get_traceback(), f"Magento Cancel Order Error: {sales_order}")
 
 
 # ── Private helpers ────────────────────────────────────────────────────────
