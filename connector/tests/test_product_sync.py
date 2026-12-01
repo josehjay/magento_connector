@@ -717,6 +717,29 @@ class TestStrictPush(unittest.TestCase):
             push_item_strict("TEST-SKU-001", MagicMock())
 
 
+class TestSyncSwitchedOff(unittest.TestCase):
+
+    @patch("connector.sync.product_sync._is_sync_enabled", return_value=False)
+    @patch("connector.sync.product_sync.frappe")
+    def test_strict_push_waits_instead_of_dropping_when_sync_off(self, mock_frappe, _off):
+        from connector.sync.product_sync import push_item_strict
+        from connector.sync.queue_worker import TaskDeferred
+        mock_frappe.cache.return_value.lock.return_value.acquire.return_value = True
+        with self.assertRaises(TaskDeferred):
+            push_item_strict("TEST-SKU-001", MagicMock())
+
+    @patch("connector.sync.product_sync.require_item_write")
+    @patch("connector.sync.product_sync._is_sync_enabled", return_value=False)
+    @patch("connector.sync.product_sync.frappe")
+    def test_button_says_sync_is_off(self, mock_frappe, _off, _perm):
+        from connector.sync.product_sync import push_item_to_magento
+        self.assertEqual(
+            push_item_to_magento("TEST-SKU-001"),
+            {"success": False, "queued": False, "error": "Magento sync is switched off in Magento Settings."},
+        )
+        mock_frappe.get_doc.assert_not_called()
+
+
 class TestPushFailureAndButton(unittest.TestCase):
 
     @patch("connector.sync.product_sync.create_log")

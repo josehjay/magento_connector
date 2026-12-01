@@ -758,6 +758,12 @@ def push_item_to_magento(item_code):
     unreachable the change is queued and sent once Magento is back.
     """
     require_item_write(item_code)
+    if not _is_sync_enabled():
+        return {
+            "success": False,
+            "queued": False,
+            "error": "Magento sync is switched off in Magento Settings.",
+        }
     try:
         return push_item_strict(item_code)
     except TaskNoLongerApplies as exc:
@@ -830,7 +836,8 @@ def push_item_strict(item_code, client=None):
 
 def _push_strict_unlocked(item_code, client=None):
     if not _is_sync_enabled():
-        raise TaskNoLongerApplies("Magento sync is switched off")
+        # Switched off mid-run: keep the row (nothing counted) for when it is back on.
+        raise TaskDeferred(300)
 
     if not item_code or not frappe.db.exists("Item", item_code):
         raise TaskNoLongerApplies(f"Item '{item_code}' no longer exists")
