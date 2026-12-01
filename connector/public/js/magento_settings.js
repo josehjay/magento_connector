@@ -290,6 +290,80 @@
         });
     }
 
+    // ── Magento Sync Queue notice + Sync now ──────────────────────────────
+    //
+    // Shown in the form intro (not the dashboard headline, which the push
+    // security banner clears independently).
+
+    function queue_notice_html(q) {
+        var esc = frappe.utils.escape_html;
+        var parts = [];
+        var since = q.down_since ? frappe.datetime.str_to_user(q.down_since) : "";
+        if (q.down_reason === "not_configured") {
+            parts.push(__("Magento connection is not configured."));
+        } else if (q.down_reason === "credentials") {
+            parts.push(__("Magento refused the connector's credentials since {0}.", [since]));
+        } else if (q.down_since) {
+            parts.push(__("Magento unreachable since {0}.", [since]));
+        }
+        if (q.waiting > 0) {
+            parts.push(__("{0} changes waiting.", [q.waiting]));
+        }
+        if (q.on_hold > 0) {
+            parts.push(__("{0} changes on hold. Press Sync now once Magento is back.", [q.on_hold]));
+        }
+        if (q.needs_attention > 0) {
+            parts.push(__("{0} changes need attention.", [q.needs_attention]));
+        }
+        if (!parts.length) return "";
+        return esc(parts.join(" ")) +
+            ' <a href="/app/magento-sync-queue">' + esc(__("Open the queue")) + "</a>";
+    }
+
+    function show_queue_status(frm) {
+        if (frm.is_new && frm.is_new()) return;
+        frappe.call({
+            method: "connector.sync.queue_actions.get_queue_summary",
+            callback: function (r) {
+                var q = r.message || {};
+                // Only nag about waiting rows during an outage; a few rows
+                // waiting a minute for the worker is normal.
+                var show = q.down_since || q.down_reason || q.on_hold > 0 || q.needs_attention > 0;
+                var html = show ? queue_notice_html(q) : "";
+                if (!html) {
+                    frm.set_intro("");
+                    return;
+                }
+                var color = (q.on_hold > 0 || q.needs_attention > 0) ? "red" : "orange";
+                frm.set_intro(html, color);
+            },
+        });
+    }
+
+    function run_queue_sync_now(frm) {
+        frappe.call({
+            method: "connector.sync.queue_actions.sync_now",
+            freeze: true,
+            freeze_message: __("Checking Magento…"),
+            callback: function (r) {
+                var res = r.message || {};
+                if (res.ok) {
+                    frappe.show_alert({
+                        message: __("{0} changes are being sent.", [res.reset || 0]),
+                        indicator: "green",
+                    });
+                } else {
+                    frappe.msgprint({
+                        title: __("Sync now"),
+                        message: frappe.utils.escape_html(res.message || __("Magento is still unreachable.")),
+                        indicator: "red",
+                    });
+                }
+                show_queue_status(frm);
+            },
+        });
+    }
+
     // ── Product map rebuild (read-only Magento) ───────────────────────────
 
     function format_rebuild_progress_html(prog) {
@@ -892,6 +966,7 @@
             }
 
             show_push_security_status(frm);
+            show_queue_status(frm);
 
             // ── Connection group ─────────────────────────────────────────
             frm.add_custom_button(__("Test Connection"), function () {
@@ -954,6 +1029,14 @@
                         },
                     });
                 });
+            }, __("Products"));
+
+            frm.add_custom_button(__("Sync now"), function () {
+                run_queue_sync_now(frm);
+            }, __("Products"));
+
+            frm.add_custom_button(__("Open Sync Queue"), function () {
+                frappe.set_route("List", "Magento Sync Queue");
             }, __("Products"));
 
             frm.add_custom_button(__("Rebuild Product Maps"), function () {

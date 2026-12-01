@@ -427,5 +427,37 @@ class TestHoldRule(unittest.TestCase):
         notify_admins("s", "m")
 
 
+
+class TestDeskFiles(unittest.TestCase):
+
+    def _read(self, *parts):
+        with open(os.path.join(APP, *parts), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_workspace_links_to_queue(self):
+        ws = json.loads(self._read("connector", "workspace", "connector", "connector.json"))
+        self.assertTrue(any(l.get("link_to") == "Magento Sync Queue" for l in ws["links"]))
+        self.assertTrue(any(s.get("link_to") == "Magento Sync Queue" for s in ws["shortcuts"]))
+        blocks = json.loads(ws["content"])
+        self.assertTrue(any((b.get("data") or {}).get("shortcut_name") == "Magento Sync Queue" for b in blocks))
+
+    def test_list_js_calls_the_three_actions(self):
+        js = self._read("connector", "doctype", "magento_sync_queue", "magento_sync_queue_list.js")
+        for method in ("sync_now", "retry_rows", "discard_rows"):
+            self.assertIn(f"connector.sync.queue_actions.{method}", js)
+        self.assertIn("Order updates are discarded for good.", js)
+
+    def test_form_js_offers_retry_and_discard(self):
+        js = self._read("connector", "doctype", "magento_sync_queue", "magento_sync_queue.js")
+        self.assertIn("connector.sync.queue_actions.retry_rows", js)
+        self.assertIn("connector.sync.queue_actions.discard_rows", js)
+
+    def test_settings_js_reads_summary_and_offers_sync_now(self):
+        js = self._read("public", "js", "magento_settings.js")
+        self.assertIn("connector.sync.queue_actions.get_queue_summary", js)
+        self.assertIn("connector.sync.queue_actions.sync_now", js)
+        self.assertIn("/app/magento-sync-queue", js)
+
+
 if __name__ == "__main__":
     unittest.main()
