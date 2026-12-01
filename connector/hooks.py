@@ -91,7 +91,12 @@ doc_events = {
 # Scheduled tasks using cron expressions
 scheduler_events = {
     "cron": {
-        # Inventory sync every 15 minutes
+        # Magento Sync Queue worker: retries waiting changes and checks
+        # Magento during an outage (rows are also sent as soon as they are added)
+        "*/5 * * * *": [
+            "connector.tasks.process_sync_queue",
+        ],
+        # Inventory sync every 15 minutes (queues Stock Push rows)
         "*/15 * * * *": [
             "connector.tasks.sync_inventory",
         ],

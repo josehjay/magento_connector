@@ -466,5 +466,66 @@ class TestOrderingAndSafety(WorkerCase):
         self.assertEqual(kwargs["response_payload"], {"updated": 2})
 
 
+
+class TestWiring(unittest.TestCase):
+
+    TASK_TYPES = {
+        "Product Push", "Product Disable", "Product Remove", "Stock Push",
+        "Attribute Values", "Order Status", "Order Comment", "Order Cancel",
+    }
+
+    def test_all_eight_task_types_have_handlers(self):
+        from connector.sync import queue_worker
+        queue_worker.load_handlers()
+        self.assertEqual(set(queue_worker.HANDLERS), self.TASK_TYPES)
+
+    def test_hooks_schedule_worker_every_5_minutes(self):
+        import connector.hooks as hooks
+        cron = hooks.scheduler_events["cron"]
+        self.assertIn("connector.tasks.process_sync_queue", cron["*/5 * * * *"])
+        every_path = [p for paths in cron.values() for p in paths]
+        self.assertFalse([p for p in every_path if "retry_failed_product_sync" in p])
+
+    def test_every_scheduled_and_event_path_resolves(self):
+        import importlib
+        import connector.hooks as hooks
+
+        paths = [p for paths in hooks.scheduler_events["cron"].values() for p in paths]
+        for events in hooks.doc_events.values():
+            for value in events.values():
+                paths.extend(value if isinstance(value, list) else [value])
+        for path in paths:
+            module, _, attr = path.rpartition(".")
+            self.assertTrue(hasattr(importlib.import_module(module), attr), path)
+
+    @patch("connector.tasks._is_magento_enabled", return_value=True)
+    @patch("connector.tasks.frappe")
+    def test_process_sync_queue_skips_when_running(self, mock_frappe, _enabled):
+        from connector import tasks
+        with patch("connector.sync.sync_queue.is_worker_running", return_value=True):
+            tasks.process_sync_queue()
+        mock_frappe.enqueue.assert_not_called()
+
+    @patch("connector.tasks._is_magento_enabled", return_value=True)
+    @patch("connector.tasks.frappe")
+    def test_process_sync_queue_enqueues_worker(self, mock_frappe, _enabled):
+        from connector import tasks
+        with patch("connector.sync.sync_queue.is_worker_running", return_value=False):
+            tasks.process_sync_queue()
+        args, kwargs = mock_frappe.enqueue.call_args
+        self.assertEqual(args[0], "connector.sync.queue_worker.process_queue")
+        self.assertEqual(kwargs["queue"], "long")
+        self.assertEqual(kwargs["timeout"], 1800)
+        self.assertEqual(kwargs["job_id"], "connector_sync_queue_worker")
+        self.assertTrue(kwargs["deduplicate"])
+
+    @patch("connector.tasks._is_magento_enabled", return_value=False)
+    @patch("connector.tasks.frappe")
+    def test_process_sync_queue_idle_when_magento_off(self, mock_frappe, _enabled):
+        from connector import tasks
+        tasks.process_sync_queue()
+        mock_frappe.enqueue.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

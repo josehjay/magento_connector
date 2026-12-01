@@ -24,6 +24,32 @@ def _is_job_running(job_id):
         return False
 
 
+def process_sync_queue():
+    """
+    Every 5 minutes: start the Magento Sync Queue worker (one at a time).
+    Rows are also sent right after they are added; this run is what retries
+    them and checks Magento during an outage.
+    """
+    if not _is_magento_enabled():
+        return
+
+    from connector.sync import sync_queue
+
+    if sync_queue.is_worker_running():
+        return
+
+    try:
+        frappe.enqueue(
+            sync_queue.WORKER_METHOD,
+            queue="long",
+            timeout=sync_queue.WORKER_TIMEOUT,
+            job_id=sync_queue.WORKER_JOB_ID,
+            deduplicate=True,
+        )
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Connector Scheduled: process_sync_queue failed")
+
+
 def sync_inventory():
     """
     Every 15 minutes: push stock quantities to Magento.
