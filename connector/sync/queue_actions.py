@@ -163,16 +163,3 @@ def get_queue_summary():
         "down_reason": (outage or {}).get("reason") or "",
         "retry_hours": sq.retry_window_hours(),
     }
-
-
-@frappe.whitelist()
-def resync_order_updates(days=14, dry_run=1):
-    """
-    Resync failed order updates from the last `days` days. Defaults to a
-    preview (counts only); pass dry_run=0 to queue them.
-    """
-    require_admin()
-    from connector.sync import status_sync
-
-    preview = str(dry_run).strip().lower() not in ("0", "false", "no", "")
-    return status_sync.resync_order_updates(days, dry_run=preview)

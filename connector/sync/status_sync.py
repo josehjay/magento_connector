@@ -24,14 +24,13 @@ The Magento admin marks the order "complete" manually once physical delivery
 is confirmed.  The ERPNext connector never auto-completes.
 """
 
-import datetime
 import json
 
 import frappe
 from connector.api.magento_client import MagentoAPIError
 from connector.connector.doctype.magento_sync_log.magento_sync_log import create_log
 from connector.sync.queue_worker import TaskNoLongerApplies, register_handler
-from connector.sync.sync_queue import ORDER_TASKS, QUEUE, enqueue_task, is_claim_fresh
+from connector.sync.sync_queue import QUEUE, enqueue_task, is_claim_fresh
 from connector.utils import is_magento_enabled, is_magento_sync_enabled
 
 
@@ -370,126 +369,6 @@ def send_order_cancel(row, client):
 register_handler("Order Status", send_order_status, _log_status_failure)
 register_handler("Order Comment", send_order_comment, _log_status_failure)
 register_handler("Order Cancel", send_order_cancel, _log_status_failure)
-
-
-# ── Resync failed order updates ────────────────────────────────────────────
-#
-# Order updates that failed before the sync queue existed cannot be replayed
-# from the Sync Log (it never stored the comment). Instead, every Magento-linked
-# Sales Order, Delivery Note and Sales Invoice submitted or cancelled in the
-# window queues the update its hook would have queued. The handlers make this
-# safe to repeat: they read Magento's history (no duplicate comments), drop
-# updates whose document changed since, and never reopen a closed order.
-
-RESYNC_MAX_DAYS = 365
-
-# Sales Order statuses that prove the submit / cancel already reached Magento.
-_SUBMIT_DONE = ("processing", "complete", "closed", "canceled")
-
-
-def _resync_since(days):
-    try:
-        days = int(days)
-    except (TypeError, ValueError):
-        frappe.throw("Days must be a whole number between 1 and 365.")
-    if days < 1 or days > RESYNC_MAX_DAYS:
-        frappe.throw("Days must be a whole number between 1 and 365.")
-    return days, frappe.utils.now_datetime() - datetime.timedelta(days=days)
-
-
-def _waiting_order_sources():
-    """(source_doctype, source_name, expect_docstatus) of order rows already in the queue."""
-    waiting = set()
-    for row in frappe.get_all(QUEUE, filters={"task_type": ["in", list(ORDER_TASKS)]}, fields=["details"]) or []:
-        try:
-            details = json.loads(row.get("details") or "{}")
-        except (TypeError, ValueError):
-            continue
-        waiting.add((details.get("source_doctype"), details.get("source_name"), details.get("expect_docstatus")))
-    return waiting
-
-
-def _linked_documents(doctype, child, link_field, since):
-    return frappe.db.sql(
-        f"""
-        SELECT DISTINCT d.name, d.docstatus, d.modified
-        FROM `tab{doctype}` d
-        INNER JOIN `tab{child}` i ON i.parent = d.name
-        INNER JOIN `tabSales Order` so ON so.name = i.{link_field}
-        WHERE d.docstatus IN (1, 2)
-          AND d.modified >= %(since)s
-          AND COALESCE(so.magento_order_id, '') != ''
-        """,
-        {"since": since},
-        as_dict=True,
-    ) or []
-
-
-def _resync_candidates(since):
-    """[(modified, doctype, name, docstatus)] oldest first, minus updates already done or waiting."""
-    found = []
-    for so in frappe.get_all(
-        "Sales Order",
-        filters={"magento_order_id": ["is", "set"], "docstatus": ["in", [1, 2]], "modified": [">=", since]},
-        fields=["name", "docstatus", "modified", "magento_order_status"],
-    ) or []:
-        mirrored = (so.get("magento_order_status") or "").strip().lower()
-        if so["docstatus"] == 1 and mirrored in _SUBMIT_DONE:
-            continue
-        if so["docstatus"] == 2 and mirrored == "canceled":
-            continue
-        found.append((so["modified"], "Sales Order", so["name"], so["docstatus"]))
-
-    for doctype, child, link_field in (
-        ("Delivery Note", "Delivery Note Item", "against_sales_order"),
-        ("Sales Invoice", "Sales Invoice Item", "sales_order"),
-    ):
-        for doc in _linked_documents(doctype, child, link_field, since):
-            found.append((doc["modified"], doctype, doc["name"], doc["docstatus"]))
-
-    waiting = _waiting_order_sources()
-    found = [f for f in found if (f[1], f[2], f[3]) not in waiting]
-    found.sort(key=lambda f: f[0])
-    return found
-
-
-def resync_order_updates(days=14, dry_run=False):
-    """
-    Queue the order updates for Magento-linked documents submitted or cancelled
-    in the last `days` days. With dry_run, only count them.
-    """
-    days, since = _resync_since(days)
-    if not _is_sync_enabled():
-        frappe.throw("Magento sync is switched off in Magento Settings.")
-
-    candidates = _resync_candidates(since)
-    counts = {"Sales Order": 0, "Delivery Note": 0, "Sales Invoice": 0}
-    for _modified, doctype, _name, _docstatus in candidates:
-        counts[doctype] += 1
-    result = {
-        "days": days,
-        "sales_orders": counts["Sales Order"],
-        "delivery_notes": counts["Delivery Note"],
-        "sales_invoices": counts["Sales Invoice"],
-        "total": len(candidates),
-        "queued": False,
-    }
-    if dry_run:
-        return result
-
-    hooks = {
-        ("Sales Order", 1): on_sales_order_submit,
-        ("Sales Order", 2): on_sales_order_cancel,
-        ("Delivery Note", 1): on_delivery_note_submit,
-        ("Delivery Note", 2): on_delivery_note_cancel,
-        ("Sales Invoice", 1): on_sales_invoice_submit,
-        ("Sales Invoice", 2): on_sales_invoice_cancel,
-    }
-    for _modified, doctype, name, docstatus in candidates:
-        hooks[(doctype, int(docstatus))](frappe.get_doc(doctype, name), "resync")
-    frappe.db.commit()
-    result["queued"] = True
-    return result
 
 
 # ── Legacy job targets (remove one release after the sync-queue deploy) ──

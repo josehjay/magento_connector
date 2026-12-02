@@ -574,13 +574,6 @@ class TestDeskFiles(unittest.TestCase):
         self.assertIn("connector.sync.queue_actions.sync_now", js)
         self.assertIn("/app/magento-sync-queue", js)
 
-    def test_settings_js_offers_resync_with_preview(self):
-        js = self._read("public", "js", "magento_settings.js")
-        self.assertIn("Resync failed order updates", js)
-        self.assertIn("connector.sync.queue_actions.resync_order_updates", js)
-        self.assertIn("dry_run: 1", js)
-        self.assertIn("dry_run: 0", js)
-
 
 if __name__ == "__main__":
     unittest.main()
