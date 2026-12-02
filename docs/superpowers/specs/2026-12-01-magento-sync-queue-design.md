@@ -247,3 +247,14 @@ The owner tests against a live Magento.
 - Which read request serves as the check.
 - Batch size and time budget of the worker.
 - Whether the queue logic sits in one module (`connector/sync/queue.py`) or is split.
+
+## Addendum (2 Dec 2026): resync failed order updates
+
+Decided with the owner:
+
+- A **Resync failed order updates** button on Magento Settings asks how many days back (default 14) and how many updates it would queue, then queues them after confirmation.
+- Updates are rebuilt from ERPNext documents, not from old Sync Log rows (those never stored the comment text): every Magento-linked Sales Order, Delivery Note and Sales Invoice submitted or cancelled in the window queues the update its hook would have queued. Products, stock and attributes need no backfill; the catch-up jobs already cover them.
+- Safety comes from the normal order handlers: history check (no duplicate comments), source docstatus check, closed orders get the comment only.
+- Stricter status rule for every Order Status send: the status moves to "processing" only when Magento still shows the order as new/pending (or already processing). Any other state — on hold, pending payment, payment review, custom states — gets the comment only.
+
+Builder's calls: Sales Orders whose Magento status is already mirrored as processing/complete/closed (submit) or canceled (cancel) are skipped; documents that already have a waiting order row are skipped; rows are queued oldest document first so per-order order is kept; the window is 1–365 days.
