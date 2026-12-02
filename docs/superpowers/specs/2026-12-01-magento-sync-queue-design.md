@@ -248,13 +248,23 @@ The owner tests against a live Magento.
 - Batch size and time budget of the worker.
 - Whether the queue logic sits in one module (`connector/sync/queue.py`) or is split.
 
-## Addendum (2 Dec 2026): resync failed order updates
+## Addendum (2 Dec 2026): resync from the Magento Sync Log
 
-Decided with the owner:
+Decided with the owner (replaces a short-lived "resync by days" button):
 
-- A **Resync failed order updates** button on Magento Settings asks how many days back (default 14) and how many updates it would queue, then queues them after confirmation.
-- Updates are rebuilt from ERPNext documents, not from old Sync Log rows (those never stored the comment text): every Magento-linked Sales Order, Delivery Note and Sales Invoice submitted or cancelled in the window queues the update its hook would have queued. Products, stock and attributes need no backfill; the catch-up jobs already cover them.
-- Safety comes from the normal order handlers: history check (no duplicate comments), source docstatus check, closed orders get the comment only.
+- In the **Magento Sync Log** list, the owner filters Failed logs, selects them, and uses **Actions → Resync**. Each selected failure is turned back into a queue row.
+- The log only stores operation, document and Magento id, so each row is rebuilt from the document's current state:
+
+| Failed log operation | Queued as |
+|---|---|
+| Product Push (Item) | Product Push for that Item |
+| Disable in Magento (Item) | Product Disable |
+| Remove from Magento (Item) | Product Remove with the logged Magento product id and the item code as SKU; dropped by the handler if the Item is active and synced again |
+| Inventory Push (Item) | Stock Push (quantity read at send time) |
+| Attribute Map (Item Attribute) | Attribute Values |
+| Status Sync (Sales Order) | The order updates for that Sales Order and its submitted/cancelled Delivery Notes and Sales Invoices; the history check skips any already in Magento |
+| anything else, Success/Skipped logs, logs without a document | skipped, with the reason shown |
+
 - Stricter status rule for every Order Status send: the status moves to "processing" only when Magento still shows the order as new/pending (or already processing). Any other state — on hold, pending payment, payment review, custom states — gets the comment only.
 
-Builder's calls: Sales Orders whose Magento status is already mirrored as processing/complete/closed (submit) or canceled (cancel) are skipped; documents that already have a waiting order row are skipped; rows are queued oldest document first so per-order order is kept; the window is 1–365 days.
+Builder's calls: a Sales Order whose Magento status already mirrors the update is not re-queued for its own submit/cancel; documents with an order row already waiting are skipped; one Sales Order selected through several logs is queued once; the logs themselves are not changed.
