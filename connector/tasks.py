@@ -24,6 +24,32 @@ def _is_job_running(job_id):
         return False
 
 
+def process_sync_queue():
+    """
+    Every 5 minutes: start the Magento Sync Queue worker (one at a time).
+    Rows are also sent right after they are added; this run is what retries
+    them and checks Magento during an outage.
+    """
+    if not _is_magento_enabled():
+        return
+
+    from connector.sync import sync_queue
+
+    if sync_queue.is_worker_running():
+        return
+
+    try:
+        frappe.enqueue(
+            sync_queue.WORKER_METHOD,
+            queue="long",
+            timeout=sync_queue.WORKER_TIMEOUT,
+            job_id=sync_queue.WORKER_JOB_ID,
+            deduplicate=True,
+        )
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Connector Scheduled: process_sync_queue failed")
+
+
 def sync_inventory():
     """
     Every 15 minutes: push stock quantities to Magento.
@@ -92,21 +118,9 @@ def sync_images():
 
 
 def full_product_sync():
-    """Hourly: push Pending / Failed / unsynced ERPNext items to Magento in batches.
-
-    Skips if a full-sync chunk or retry job is already running.
-    """
+    """Hourly: queue Pending / Failed / unsynced / edited ERPNext items for Magento."""
     if not _is_magento_enabled():
         return
-
-    from connector.sync.product_sync import is_full_product_sync_running
-
-    if is_full_product_sync_running() or _is_job_running("magento_retry_failed_sync"):
-        frappe.logger("connector").info(
-            "full_product_sync: existing Magento product sync job running; skipping."
-        )
-        return
-
     try:
         from connector.sync.product_sync import full_product_sync as _sync
         _sync()
@@ -115,14 +129,12 @@ def full_product_sync():
 
 
 def retry_failed_product_sync():
-    """Every 30 minutes: batch-retry Pending/Failed Magento Product Map rows."""
-    if not _is_magento_enabled():
-        return
-    try:
-        from connector.sync.product_sync import retry_failed_product_sync as _sync
-        _sync()
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Connector Scheduled: retry_failed_product_sync failed")
+    """
+    Legacy scheduler target (remove one release after the sync-queue deploy).
+    Retries now live on the Magento Sync Queue; a job queued before the
+    deploy finds nothing to do.
+    """
+    return None
 
 
 def cleanup_disabled_products():

@@ -63,13 +63,15 @@
    "fieldtype": "Int",
    "label": "Retry Count",
    "default": "0",
-   "description": "Number of consecutive failed sync attempts"
+   "description": "Number of consecutive failed sync attempts",
+   "hidden": 1
   },
   {
    "fieldname": "last_failed_at",
    "fieldtype": "Datetime",
    "label": "Last Failed At",
-   "description": "Timestamp of the last failed sync attempt (used for exponential backoff)"
+   "description": "Timestamp of the last failed sync attempt (used for exponential backoff)",
+   "hidden": 1
   },
   {
    "collapsible": 1,

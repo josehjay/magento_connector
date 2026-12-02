@@ -193,5 +193,189 @@ class TestMagentoAPIError(unittest.TestCase):
         self.assertIn("Not found", str(err))
 
 
+def _settings(**overrides):
+    settings = MagicMock()
+    settings.magento_url = "https://magento.test"
+    settings.magento_store_code = "default"
+    settings.use_integration_token = True
+    settings.get_password.return_value = "tok"
+    settings.cached_token = None
+    settings.token_expiry = None
+    settings.admin_username = "admin"
+    for k, v in overrides.items():
+        setattr(settings, k, v)
+    return settings
+
+
+def _resp(status=200, body=None):
+    import json as _json
+    resp = MagicMock()
+    resp.status_code = status
+    resp.text = _json.dumps(body if body is not None else {})
+    resp.json.return_value = body if body is not None else {}
+    return resp
+
+
+class TestErrorKinds(unittest.TestCase):
+
+    def test_kinds(self):
+        from connector.api.magento_client import MagentoAPIError as E
+        cases = [  # (kwargs, is_unavailable, reason)
+            ({}, True, "unreachable"),
+            ({"status_code": 503}, True, "unreachable"),
+            ({"status_code": 500}, True, "unreachable"),
+            ({"status_code": 429}, True, "unreachable"),
+            ({"status_code": 401}, True, "credentials"),
+            ({"status_code": 403}, True, "credentials"),
+            ({"not_configured": True}, True, "not_configured"),
+            ({"status_code": 400}, False, ""),
+            ({"status_code": 404}, False, ""),
+            ({"status_code": 422}, False, ""),
+        ]
+        for kwargs, unavailable, reason in cases:
+            err = E("x", **kwargs)
+            self.assertEqual((err.is_unavailable, err.unavailable_reason), (unavailable, reason), kwargs)
+
+    @patch("connector.api.magento_client.frappe")
+    def test_missing_url_and_missing_token_are_not_configured(self, mock_frappe):
+        from connector.api.magento_client import MagentoAPIError, MagentoClient
+        no_token = _settings()
+        no_token.get_password.return_value = ""
+        for settings in (
+            _settings(magento_url=""),
+            _settings(magento_url="magento.test/no-scheme"),
+            no_token,
+        ):
+            mock_frappe.get_single.return_value = settings
+            with self.assertRaises(MagentoAPIError) as ctx:
+                MagentoClient()
+            self.assertTrue(ctx.exception.not_configured, settings.magento_url)
+            self.assertEqual(ctx.exception.unavailable_reason, "not_configured")
+
+    @patch("connector.api.magento_client.requests.post")
+    @patch("connector.api.magento_client.frappe")
+    def test_token_fetch_network_error_is_magento_api_error(self, mock_frappe, mock_post):
+        import requests
+        from connector.api.magento_client import MagentoAPIError, MagentoClient
+        mock_frappe.get_single.return_value = _settings(use_integration_token=False)
+        mock_post.side_effect = requests.ConnectionError("refused")
+        with self.assertRaises(MagentoAPIError) as ctx:
+            MagentoClient()
+        self.assertIsNone(ctx.exception.status_code)
+        self.assertEqual(ctx.exception.unavailable_reason, "unreachable")
+
+
+class TestNoRepeatPosts(unittest.TestCase):
+
+    def _client(self, mock_frappe, mock_session_cls):
+        from connector.api.magento_client import MagentoClient
+        mock_frappe.get_single.return_value = _settings()
+        session = MagicMock()
+        mock_session_cls.return_value = session
+        client = MagentoClient()
+        client.api_bases = client.api_bases[:1]
+        return client, session
+
+    @patch("connector.api.magento_client.time.sleep")
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_post_without_retry_calls_session_once_on_timeout(self, mock_frappe, mock_session_cls, _sleep):
+        import requests
+        from connector.api.magento_client import MagentoAPIError
+        client, session = self._client(mock_frappe, mock_session_cls)
+        session.request.side_effect = requests.Timeout("slow")
+        with self.assertRaises(MagentoAPIError):
+            client.post("/x", retry_on_error=False)
+        self.assertEqual(session.request.call_count, 1)
+
+    @patch("connector.api.magento_client.time.sleep")
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_default_post_still_retries(self, mock_frappe, mock_session_cls, _sleep):
+        import requests
+        from connector.api.magento_client import MagentoAPIError
+        client, session = self._client(mock_frappe, mock_session_cls)
+        session.request.side_effect = requests.Timeout("slow")
+        with self.assertRaises(MagentoAPIError):
+            client.post("/x")
+        self.assertEqual(session.request.call_count, 3)
+
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_order_posts_are_not_repeated(self, mock_frappe, mock_session_cls):
+        client, _ = self._client(mock_frappe, mock_session_cls)
+        client.post = MagicMock(return_value=True)
+        client.ensure_invoice_for_processing = MagicMock()
+        client.update_order_status(77, "processing", "c")
+        client.add_order_comment(77, "c")
+        client.cancel_order(77)
+        for c in client.post.call_args_list:
+            self.assertIs(c.kwargs.get("retry_on_error"), False, c)
+
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_order_status_does_not_fall_back_on_500(self, mock_frappe, mock_session_cls):
+        from connector.api.magento_client import MagentoAPIError
+        client, _ = self._client(mock_frappe, mock_session_cls)
+        client.ensure_invoice_for_processing = MagicMock()
+        client.post = MagicMock(side_effect=MagentoAPIError("boom", 500))
+        with self.assertRaises(MagentoAPIError):
+            client.update_order_status(77, "processing", "c")
+        paths = [c.args[0] for c in client.post.call_args_list]
+        self.assertNotIn("/orders/77/comments", paths)
+
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_order_status_falls_back_on_404(self, mock_frappe, mock_session_cls):
+        from connector.api.magento_client import MagentoAPIError
+        client, _ = self._client(mock_frappe, mock_session_cls)
+        client.ensure_invoice_for_processing = MagicMock()
+        client.post = MagicMock(side_effect=[MagentoAPIError("nf", 404), True])
+        client.update_order_status(77, "processing", "c")
+        paths = [c.args[0] for c in client.post.call_args_list]
+        self.assertEqual(paths, ["/erpnext/order/77/status", "/orders/77/comments"])
+
+
+class TestOrderHelpers(unittest.TestCase):
+
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_ping_is_one_short_get(self, mock_frappe, mock_session_cls):
+        from connector.api.magento_client import MagentoClient
+        mock_frappe.get_single.return_value = _settings()
+        session = MagicMock()
+        mock_session_cls.return_value = session
+        session.request.return_value = _resp(200, {"items": []})
+        MagentoClient().ping()
+        self.assertEqual(session.request.call_count, 1)
+        method, url = session.request.call_args.args[:2]
+        self.assertEqual(method, "GET")
+        self.assertTrue(url.endswith("/products"))
+        self.assertEqual(session.request.call_args.kwargs["timeout"], (5, 10))
+
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_ping_raises_on_failure(self, mock_frappe, mock_session_cls):
+        from connector.api.magento_client import MagentoAPIError, MagentoClient
+        mock_frappe.get_single.return_value = _settings()
+        session = MagicMock()
+        mock_session_cls.return_value = session
+        session.request.return_value = _resp(503, {"message": "maintenance"})
+        with self.assertRaises(MagentoAPIError) as ctx:
+            MagentoClient().ping()
+        self.assertTrue(ctx.exception.is_unavailable)
+
+    @patch("connector.api.magento_client.requests.Session")
+    @patch("connector.api.magento_client.frappe")
+    def test_order_has_comment(self, mock_frappe, mock_session_cls):
+        from connector.api.magento_client import MagentoClient
+        mock_frappe.get_single.return_value = _settings()
+        client = MagentoClient()
+        order = {"status_histories": [{"comment": "  Delivery Note DN-1 submitted.  "}, {"comment": None}]}
+        self.assertTrue(client.order_has_comment(order, "Delivery Note DN-1 submitted."))
+        self.assertFalse(client.order_has_comment(order, "Delivery Note DN-2 submitted."))
+        self.assertFalse(client.order_has_comment({}, "anything"))
+
+
 if __name__ == "__main__":
     unittest.main()

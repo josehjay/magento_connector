@@ -8,28 +8,37 @@ listed in Magento Settings → Stock Warehouses (all non-group warehouses when
 none are chosen), floored at 0. Subtracting reserved_qty stops Magento from
 selling units already promised to open Sales Orders.
 
-Only changes are pushed: an item is sent when its qty differs from the
+Only changes are pushed: an item is queued when its qty differs from the
 Magento Product Map's last_pushed_qty, when it was never pushed, or when the
 last push is older than FULL_RESYNC_HOURS (safety net for edits made directly
-in Magento or lost requests). One PUT per item is kept on purpose: Magento's
-async bulk APIs need message-queue consumers we cannot verify are running.
+in Magento or lost requests).
+
+The scheduled job only decides WHICH items need a push and adds Stock Push
+rows to the Magento Sync Queue; the queue worker sends them through
+send_stock(), which reads the quantity at send time so a row that waited
+through an outage always sends the current figure. One PUT per item is kept
+on purpose: Magento's async bulk APIs need message-queue consumers we cannot
+verify are running.
 """
 
 from datetime import timedelta
 
 import frappe
-from connector.api.magento_client import MagentoClient, MagentoAPIError
+from connector.api.magento_client import MagentoClient  # noqa: F401 (tests assert it is never built)
 from connector.connector.doctype.magento_sync_log.magento_sync_log import (
     create_log,
 )
+from connector.sync.queue_worker import TaskNoLongerApplies, register_handler
+from connector.sync.product_sync import stock_key
+from connector.sync.sync_queue import enqueue_scheduled_bulk, kick_worker
 from connector.utils import is_magento_enabled
 
 # Kept as a module-level name: tests patch it.
 _is_magento_enabled = is_magento_enabled
 
 FULL_RESYNC_HOURS = 24
-COMMIT_EVERY = 50
 QTY_EPSILON = 1e-6
+
 
 
 def _resolve_send_stock(per_item, send_stock_global):
@@ -128,7 +137,7 @@ def sync_inventory():
     Main entry point called by the scheduler (enqueued by tasks.sync_inventory).
     Only items with a Synced Magento Product Map row, enabled in ERPNext and
     allowed by Send Stock (global + per-Item override) are considered; of
-    those, only changed / stale ones are pushed.
+    those, the changed / stale ones get a Stock Push row in the sync queue.
     """
     if not _is_magento_enabled():
         return
@@ -137,9 +146,7 @@ def sync_inventory():
     if not sync_enabled:
         return
 
-    send_stock_global = frappe.db.get_single_value("Magento Settings", "send_stock_to_magento")
-    if send_stock_global is None:
-        send_stock_global = True
+    send_stock_global = _send_stock_global()
 
     mapped_items = frappe.get_all(
         "Magento Product Map",
@@ -170,7 +177,7 @@ def sync_inventory():
         qty = qty_map.get(code, 0.0)
         row = mapped[code]
         if _needs_push(qty, row.get("last_pushed_qty"), row.get("last_stock_push_on"), resync_before):
-            to_push.append((code, qty))
+            to_push.append(code)
 
     unchanged = len(item_codes) - len(to_push)
     if not to_push:
@@ -179,70 +186,59 @@ def sync_inventory():
         )
         return
 
-    try:
-        client = MagentoClient()
-    except Exception as e:
-        frappe.log_error(str(e), "Magento Inventory Sync: Client Init Failed")
-        return
-
-    success_count = 0
-    fail_count = 0
-
-    for item_code, qty in to_push:
-        row = mapped[item_code]
-        sku = row.get("magento_sku") or item_code
-        try:
-            client.update_stock(sku, qty)
-        except MagentoAPIError as e:
-            fail_count += 1
-            create_log(
-                operation="Inventory Push",
-                status="Failed",
-                doctype_name="Item",
-                document_name=item_code,
-                magento_id=sku,
-                error_message=str(e),
-                request_payload={"sku": sku, "qty": qty},
-            )
-            continue
-        except Exception:
-            fail_count += 1
-            frappe.log_error(frappe.get_traceback(), f"Magento Inventory Sync Error: {item_code}")
-            continue
-
-        success_count += 1
-        try:
-            frappe.db.set_value(
-                "Magento Product Map",
-                row.get("name") or item_code,
-                {"last_pushed_qty": qty, "last_stock_push_on": frappe.utils.now_datetime()},
-                update_modified=False,
-            )
-        except Exception:
-            # Not fatal: the item is simply pushed again next run.
-            frappe.log_error(frappe.get_traceback(), f"Magento Inventory Sync: map update failed {item_code}")
-        if success_count % COMMIT_EVERY == 0:
-            frappe.db.commit()
-
-    if success_count:
-        frappe.db.commit()
-
+    added = enqueue_scheduled_bulk(
+        "Stock Push", "Item", [(code, stock_key(code), False) for code in to_push]
+    )
+    kick_worker()
     frappe.logger("connector").info(
-        f"sync_inventory: {success_count} updated, {fail_count} failed, "
-        f"{unchanged} unchanged out of {len(item_codes)} items "
-        f"(warehouses: {', '.join(warehouses) if warehouses else 'all'})."
+        f"sync_inventory: {len(to_push)} item(s) need a stock push ({added} new queue row(s)), "
+        f"{unchanged} unchanged (warehouses: {', '.join(warehouses) if warehouses else 'all'})."
     )
 
-    if success_count > 0:
-        create_log(
-            operation="Inventory Push",
-            status="Success",
-            doctype_name="Bin",
-            document_name="Bulk Sync",
-            response_payload={
-                "updated": success_count,
-                "failed": fail_count,
-                "unchanged": unchanged,
-                "warehouses": warehouses or "all",
-            },
-        )
+
+def _send_stock_global():
+    value = frappe.db.get_single_value("Magento Settings", "send_stock_to_magento")
+    return True if value is None else value
+
+
+# ---------------------------------------------------------------------------
+# Queue handler
+# ---------------------------------------------------------------------------
+
+def send_stock(row, client):
+    """Stock Push row: send the item's CURRENT available quantity to Magento."""
+    item_code = row["reference_name"]
+    map_row = frappe.db.get_value(
+        "Magento Product Map", item_code, ["name", "magento_sku", "sync_status"], as_dict=True
+    )
+    if not map_row or map_row.get("sync_status") != "Synced":
+        raise TaskNoLongerApplies("Item is not synced to Magento")
+
+    item = frappe.db.get_value("Item", item_code, ["disabled", "magento_send_stock"], as_dict=True)
+    if not item or item.get("disabled"):
+        raise TaskNoLongerApplies("Item is disabled or gone")
+    if not _resolve_send_stock(item.get("magento_send_stock"), _send_stock_global()):
+        raise TaskNoLongerApplies("Send Stock is off for this Item")
+
+    qty = _get_available_qty([item_code], _get_stock_warehouses()).get(item_code, 0.0)
+    sku = map_row.get("magento_sku") or item_code
+    client.update_stock(sku, qty)
+    frappe.db.set_value(
+        "Magento Product Map",
+        map_row.get("name") or item_code,
+        {"last_pushed_qty": qty, "last_stock_push_on": frappe.utils.now_datetime()},
+        update_modified=False,
+    )
+
+
+def _log_stock_failure(row, exc):
+    create_log(
+        operation="Inventory Push",
+        status="Failed",
+        doctype_name="Item",
+        document_name=row.get("reference_name"),
+        error_message=str(exc),
+    )
+
+
+register_handler("Stock Push", send_stock, _log_stock_failure)

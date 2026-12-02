@@ -22,6 +22,21 @@ frappe.ui.form.on("Item", {
                     callback(r) {
                         if (!r.exc) {
                             var result = r.message || {};
+                            if (result.success === false) {
+                                if (result.queued) {
+                                    frappe.show_alert({
+                                        message: __("Magento is unreachable. The change is queued and will be sent when Magento is back."),
+                                        indicator: "orange",
+                                    }, 10);
+                                } else {
+                                    frappe.show_alert({
+                                        message: __("Push to Magento failed: {0}", [result.error || __("unknown error")]),
+                                        indicator: "red",
+                                    }, 10);
+                                }
+                                frm.reload_doc();
+                                return;
+                            }
                             var parts = [__("Item pushed to Magento.")];
                             if (result.image && result.image.image_updated) {
                                 parts.push(__("Image synced from Magento."));

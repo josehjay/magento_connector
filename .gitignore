@@ -6,3 +6,6 @@ graphify-out/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Plan execution scratch (superpowers)
+.superpowers/

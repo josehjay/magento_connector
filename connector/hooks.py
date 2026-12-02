@@ -91,7 +91,12 @@ doc_events = {
 # Scheduled tasks using cron expressions
 scheduler_events = {
     "cron": {
-        # Inventory sync every 15 minutes
+        # Magento Sync Queue worker: retries waiting changes and checks
+        # Magento during an outage (rows are also sent as soon as they are added)
+        "*/5 * * * *": [
+            "connector.tasks.process_sync_queue",
+        ],
+        # Inventory sync every 15 minutes (queues Stock Push rows)
         "*/15 * * * *": [
             "connector.tasks.sync_inventory",
         ],
@@ -109,11 +114,10 @@ scheduler_events = {
             "connector.tasks.full_product_sync",
             "connector.tasks.sync_attribute_options",
         ],
-        # Image URL sync + Magento Product Map Pending/Failed batch +
-        # remove Magento products for Items disabled in ERPNext
+        # Image URL sync + queue removal of Magento products for Items
+        # disabled in ERPNext
         "*/30 * * * *": [
             "connector.tasks.sync_images",
-            "connector.tasks.retry_failed_product_sync",
             "connector.tasks.cleanup_disabled_products",
         ],
         # Magento Sync Log retention — scrub payloads + delete old rows daily

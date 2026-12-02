@@ -158,32 +158,41 @@ class TestRemoteSiteSync(unittest.TestCase):
 
 class TestCancellationComments(unittest.TestCase):
 
+    @patch("connector.sync.status_sync.enqueue_task")
     @patch("connector.sync.status_sync._is_sync_enabled", return_value=True)
     @patch("connector.sync.status_sync._magento_orders_for_si", return_value=[("SO-1", 77)])
     @patch("connector.sync.status_sync.frappe")
-    def test_invoice_cancel_queues_comment_only_job(self, mock_frappe, _orders, _enabled):
+    def test_invoice_cancel_queues_comment_only_row(self, mock_frappe, _orders, _enabled, mock_enqueue):
         from connector.sync.status_sync import on_sales_invoice_cancel
 
         doc = MagicMock()
         doc.name = "SINV-1"
         on_sales_invoice_cancel(doc, "on_cancel")
 
-        self.assertEqual(
-            mock_frappe.enqueue.call_args[0][0],
-            "connector.sync.status_sync._push_order_comment",
-        )
+        self.assertEqual(mock_enqueue.call_args.args[0], "Order Comment")
 
     @patch("connector.sync.status_sync.create_log")
-    @patch("connector.sync.status_sync.MagentoClient")
-    def test_comment_job_never_requests_processing(self, mock_client_cls, _log):
-        from connector.sync.status_sync import _push_order_comment
+    @patch("connector.sync.status_sync.frappe")
+    def test_comment_handler_never_requests_processing(self, mock_frappe, _log):
+        from connector.sync.status_sync import send_order_comment
 
-        _push_order_comment("SO-1", 77, "Sales Invoice SINV-1 was cancelled in ERPNext.")
+        mock_frappe.db.get_value.return_value = 2
+        client = MagicMock()
+        client.order_has_comment.return_value = False
+        send_order_comment({
+            "reference_name": "SO-1",
+            "last_tried_at": None,
+            "details": {
+                "magento_order_id": 77,
+                "comment": "Sales Invoice SINV-1 was cancelled in ERPNext.",
+                "source_doctype": "Sales Invoice",
+                "source_name": "SINV-1",
+                "expect_docstatus": 2,
+            },
+        }, client)
 
-        client = mock_client_cls.return_value
         client.add_order_comment.assert_called_once()
         client.update_order_status.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

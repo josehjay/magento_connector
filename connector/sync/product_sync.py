@@ -1,39 +1,42 @@
 """
 Product Sync: ERPNext Item → Magento Product
 
-Triggered by:
-  - Item.after_insert / Item.on_update  (real-time, deduplicated by job_name)
-  - Item.on_trash                       (delete Magento product + map)
-  - Item disabled                       (delete Magento product + map, like on_trash)
-  - tasks.full_product_sync()           (hourly catch-up in batches; also "Sync All Products Now")
-  - tasks.retry_failed_product_sync()   (every 30 min, Pending + Failed with backoff)
-  - tasks.cleanup_disabled_products()   (every 30 min, retry removal for disabled Items still mapped)
+Every change goes through the Magento Sync Queue (connector/sync/sync_queue.py);
+the queue worker calls the handlers registered at the bottom of this file.
+
+Rows are added by:
+  - Item.after_insert / Item.on_update  (push, disable, or remove; one row per item)
+  - Item Price changes on the Magento price list  (push)
+  - Item.on_trash                       (remove, with the old Magento id/SKU)
+  - tasks.full_product_sync()           (hourly: never synced / Pending / Failed /
+                                         edited since last sync — also "Sync All Products Now")
+  - tasks.cleanup_disabled_products()   (every 30 min: disabled Items still mapped)
 
 Disabled Items are never pushed. If an Item is disabled after being synced,
-its Magento product is deleted right away (background job after commit).
-Re-enabling the Item re-creates the product on the next push.
+its Magento product is deleted. Re-enabling the Item re-creates the product
+on the next push.
 
-full_product_sync() only pushes enabled items that aren't already "Synced" in
-the Magento Product Map (never synced, "Pending", "Failed"-and-not-exhausted, or
-"Synced" but edited in ERPNext since) — it complements Rebuild Product Maps
-rather than re-pushing everything that tool already restored.
-
-Retry strategy (exponential backoff):
-  retry_count 1 → wait  5 min before retry
-  retry_count 2 → wait 10 min
-  retry_count 3 → wait 20 min
-  retry_count 4 → wait 40 min
-  retry_count 5+ → wait 60 min (capped)
-  retry_count > MAX_RETRIES → item is skipped until manually triggered or item is re-saved
+Handlers raise on any Magento failure; the queue worker decides whether it
+was an outage (retry, nothing counted) or a rejection (retry twice, then
+Needs Attention). A push only counts as done when the all-store-views update
+and the variant link also worked.
 """
 
-import time
-
 import frappe
-from frappe.utils.background_jobs import is_job_enqueued
 from connector.api.magento_client import MagentoClient, MagentoAPIError
 from connector.security.permissions import require_item_write
 from connector.utils import is_magento_enabled, is_magento_sync_enabled
+from connector.sync.sync_queue import (
+    drop_tasks,
+    enqueue_scheduled_bulk,
+    enqueue_task,
+    kick_worker,
+)
+from connector.sync.queue_worker import (
+    TaskDeferred,
+    TaskNoLongerApplies,
+    register_handler,
+)
 from connector.connector.doctype.magento_product_map.magento_product_map import (
     get_magento_product_id,
     upsert_map,
@@ -43,67 +46,53 @@ from connector.connector.doctype.magento_sync_log.magento_sync_log import (
     create_log,
 )
 
-# Items that have failed more than this many times are not retried automatically.
-# They are only retried when the item is explicitly saved or manually triggered.
-MAX_RETRIES = 10
-
-# Number of items per batch job. Kept small so each job finishes within timeout
-# (each item may do 2+ Magento API calls; slow responses can exceed 600s with 50 items).
+# Disabled Items handed to the queue per cleanup run.
 BATCH_SIZE = 20
-
-# Timeout in seconds for each batch job (long queue).
-BATCH_JOB_TIMEOUT = 900
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _enqueue_product_job(method_path, item_code, timeout=120, **job_kwargs):
-    """Enqueue a product sync job with consistent defaults."""
-    if "remove_from_magento" in method_path:
-        job_prefix = "magento_remove_"
-    elif "disable_in_magento" in method_path:
-        job_prefix = "magento_disable_"
-    else:
-        job_prefix = "magento_product_sync_"
-    frappe.enqueue(
-        method_path,
-        queue="default",
-        timeout=timeout,
-        job_id=f"{job_prefix}{item_code}",
-        deduplicate=True,
-        enqueue_after_commit=True,
-        item_code=item_code,
-        **job_kwargs,
-    )
+def product_key(item_code):
+    """Queue replace key shared by push, disable and remove: newest wins."""
+    return f"product:{item_code}"
 
 
-def _enqueue_product_sync(item_code, mode):
+def stock_key(item_code):
+    return f"stock:{item_code}"
+
+
+_TASK_BY_MODE = {
+    "push": "Product Push",
+    "disable": "Product Disable",
+    "remove": "Product Remove",
+}
+
+
+def _enqueue_product_sync(item_code, mode, details=None):
     """
-    Queue a product push, Magento disable, or removal so it runs in a
-    background worker AFTER the current transaction commits.
-
-    Doing the Magento API calls inline (inside an `after_commit` callback)
-    holds the user's save HTTP request open while Magento is contacted.
-    If Magento is slow, unreachable, or any of the multiple intermediate
-    `frappe.db.commit()` calls error out, the response can collapse into a
-    Frappe website 404 page (the user sees "Item <name> not found").
-    Always enqueueing keeps saves instant and isolates Magento failures
-    from the user's request.
+    Queue a product push, Magento disable, or removal. The row is written in
+    the caller's transaction and sent by the queue worker after commit, so a
+    save never waits on Magento and a rolled-back save leaves no row.
     """
-    method_by_mode = {
-        # Internal (unguarded) function: the job runs as the saving user or
-        # Administrator and must not depend on the whitelisted wrapper's guard.
-        "push": ("connector.sync.product_sync._push_item_to_magento", 120),
-        "disable": ("connector.sync.product_sync.disable_in_magento", 60),
-        "remove": ("connector.sync.product_sync.remove_from_magento", 60),
-    }
-    if mode not in method_by_mode:
+    task_type = _TASK_BY_MODE.get(mode)
+    if not task_type:
         return
-
-    method_path, timeout = method_by_mode[mode]
-    _enqueue_product_job(method_path, item_code, timeout=timeout)
+    is_template = False
+    if mode == "push":
+        is_template = bool(frappe.db.get_value("Item", item_code, "has_variants"))
+    else:
+        # Stock for a product about to be disabled/removed is moot.
+        drop_tasks([stock_key(item_code)])
+    enqueue_task(
+        task_type,
+        "Item",
+        item_code,
+        replace_key=product_key(item_code),
+        details=details,
+        is_template=is_template,
+    )
 
 
 def _has_magento_map(item_code):
@@ -252,13 +241,6 @@ def _get_attribute_set_for_item_group(item_group):
             except (TypeError, ValueError):
                 pass
     return 4
-
-
-def _backoff_minutes(retry_count):
-    """Return minutes to wait before retrying. Capped at 60 minutes."""
-    if retry_count <= 0:
-        return 0
-    return min(5 * (2 ** (retry_count - 1)), 60)
 
 
 def _get_variant_attributes(item_code):
@@ -482,13 +464,13 @@ def on_item_trash(doc, method):
     """
     Hook: Item on_trash.
     ERPNext is the source of truth for products — when an Item is deleted,
-    enqueue Magento removal (and map cleanup) after the delete commits.
+    queue the Magento removal (sent once the delete commits).
     """
     item_code = (doc.get("item_code") or doc.get("name") or "").strip()
     if not item_code:
         return
 
-    # Snapshot the map before deleting it: the removal job runs after commit,
+    # Snapshot the map before deleting it: the removal is sent after commit,
     # when neither the Item nor the map exists any more.
     map_row = frappe.db.get_value(
         "Magento Product Map",
@@ -512,12 +494,13 @@ def on_item_trash(doc, method):
     if not doc.get("sync_to_magento") and not has_map:
         return
 
-    _enqueue_product_job(
-        "connector.sync.product_sync.remove_from_magento",
+    _enqueue_product_sync(
         item_code,
-        timeout=60,
-        magento_product_id=map_row.get("magento_product_id") or doc.get("magento_product_id"),
-        magento_sku=map_row.get("magento_sku") or item_code,
+        mode="remove",
+        details={
+            "magento_product_id": map_row.get("magento_product_id") or doc.get("magento_product_id"),
+            "magento_sku": map_row.get("magento_sku") or item_code,
+        },
     )
 
 
@@ -566,17 +549,17 @@ def on_item_price_change(doc, method):
 # Disable / remove product from Magento
 # ---------------------------------------------------------------------------
 
-def disable_in_magento(item_code):
+def disable_in_magento(item_code, strict=False):
     """
     Remove the Magento product for an ERPNext Item that has been disabled —
     same outcome as deleting the Item: the Magento product is deleted and the
     map row + Item Magento fields are cleared. Re-enabling the Item later
     simply re-creates the product on the next push.
 
-    Unlike remove_from_magento(), a failed delete keeps the map row so
-    cleanup_disabled_items_from_magento() retries it on the 30-minute
-    schedule; meanwhile the product is set to Disabled (best effort) so it
-    cannot be sold.
+    A failed delete keeps the map row; meanwhile the product is set to
+    Disabled (best effort) so it cannot be sold. With strict=True (queue
+    handler) the failure is raised so the queue retries it, and a row for an
+    Item re-enabled since raises TaskNoLongerApplies.
     """
     if not _is_magento_enabled():
         return
@@ -588,6 +571,8 @@ def disable_in_magento(item_code):
         frappe.logger("connector").info(
             f"disable_in_magento: Item '{item_code}' is no longer disabled; skipping."
         )
+        if strict:
+            raise TaskNoLongerApplies("Item is no longer disabled")
         return
 
     map_row = frappe.db.get_value(
@@ -612,13 +597,16 @@ def disable_in_magento(item_code):
                 if e.status_code != 404:
                     raise
                 note = "Product already absent in Magento; map cleared."
-        except Exception:
-            frappe.log_error(frappe.get_traceback(), "Connector: Remove disabled Item from Magento")
+        except Exception as exc:
+            if not strict:
+                frappe.log_error(frappe.get_traceback(), "Connector: Remove disabled Item from Magento")
             # Keep the product off the storefront until the retry succeeds.
             try:
                 MagentoClient().update_product(sku, {"status": 2})
             except Exception:
                 pass
+            if strict:
+                raise exc
             create_log(
                 operation="Remove from Magento",
                 status="Failed",
@@ -656,10 +644,10 @@ def disable_in_magento(item_code):
 
 def cleanup_disabled_items_from_magento():
     """
-    Safety net: retry removal of Magento products for ERPNext Items that are
-    still disabled but still have a Magento Product Map row (the immediate
-    removal failed, or the Item was disabled while sync was off). Runs in
-    batches so Magento is not flooded; leftovers go to the next run.
+    Safety net: queue removal of Magento products for ERPNext Items that are
+    still disabled but still have a Magento Product Map row (the Item was
+    disabled while sync was off, or an older removal never finished). A row
+    that is already queued is left as it is.
     """
     if not _is_magento_enabled():
         return
@@ -679,43 +667,15 @@ def cleanup_disabled_items_from_magento():
     if not rows:
         return
 
-    item_codes = [row["item_code"] for row in rows]
-    frappe.enqueue(
-        "connector.sync.product_sync._run_batch_disabled_cleanup",
-        queue="long",
-        timeout=BATCH_JOB_TIMEOUT,
-        job_id="magento_cleanup_disabled",
-        deduplicate=True,
-        enqueue_after_commit=True,
-        item_codes=item_codes,
-    )
+    entries = [(row["item_code"], product_key(row["item_code"]), False) for row in rows]
+    added = enqueue_scheduled_bulk("Product Disable", "Item", entries)
+    kick_worker()
     frappe.logger("connector").info(
-        f"cleanup_disabled_items_from_magento: enqueued removal for {len(item_codes)} disabled item(s)."
+        f"cleanup_disabled_items_from_magento: queued removal for {added} disabled item(s)."
     )
 
 
-def _run_batch_disabled_cleanup(item_codes):
-    """Remove Magento products for a batch of disabled ERPNext items."""
-    logger = frappe.logger("connector")
-    removed = 0
-    for item_code in item_codes or []:
-        try:
-            # disable_in_magento skips Items re-enabled since enqueue and
-            # keeps the map on failure so the next run retries.
-            disable_in_magento(item_code)
-            if not frappe.db.exists("Magento Product Map", item_code):
-                removed += 1
-        except Exception as e:
-            frappe.log_error(
-                f"Disabled cleanup failed for {item_code}: {e}",
-                "Connector Disabled Item Cleanup",
-            )
-    logger.info(
-        f"_run_batch_disabled_cleanup: removed {removed} of {len(item_codes or [])} item(s)."
-    )
-
-
-def remove_from_magento(item_code, magento_product_id=None, magento_sku=None):
+def remove_from_magento(item_code, magento_product_id=None, magento_sku=None, strict=False):
     """
     Delete (or disable) the Magento product for an ERPNext Item, then remove
     the map entry and clear Magento fields on the Item when it still exists.
@@ -723,6 +683,10 @@ def remove_from_magento(item_code, magento_product_id=None, magento_sku=None):
     Used when Sync to Magento is unchecked or when the Item is deleted —
     ERPNext is the single source of truth for the catalog. On Item delete the
     map is already gone, so on_item_trash passes its id/sku in explicitly.
+
+    With strict=True (queue handler) a Magento failure is raised before the
+    map is touched, so the queue retries it. A delete Magento refuses that is
+    followed by a successful disable still counts as done.
     """
     map_row = frappe.db.get_value(
         "Magento Product Map",
@@ -745,6 +709,13 @@ def remove_from_magento(item_code, magento_product_id=None, magento_sku=None):
             except MagentoAPIError as e:
                 if e.status_code == 404:
                     pass  # already gone
+                elif strict and e.is_unavailable:
+                    # Keep the product off sale while the removal is retried.
+                    try:
+                        client.update_product(sku, {"status": 2})
+                    except Exception:
+                        pass
+                    raise
                 else:
                     # Fall back to disabling if Magento refuses hard delete.
                     try:
@@ -753,6 +724,8 @@ def remove_from_magento(item_code, magento_product_id=None, magento_sku=None):
                         if disable_err.status_code != 404:
                             raise
         except Exception:
+            if strict:
+                raise
             frappe.log_error(frappe.get_traceback(), "Connector: Remove from Magento")
 
     if map_row or frappe.db.exists("Magento Product Map", item_code):
@@ -786,10 +759,39 @@ def remove_from_magento(item_code, magento_product_id=None, magento_sku=None):
 def push_item_to_magento(item_code):
     """
     Whitelisted "Push to Magento" button on the Item form. Requires write
-    permission on the Item; background jobs call _push_item_to_magento().
+    permission on the Item. Pushes now and returns the result; if Magento is
+    unreachable the change is queued and sent once Magento is back.
     """
     require_item_write(item_code)
-    return _push_item_to_magento(item_code)
+    if not _is_sync_enabled():
+        return {
+            "success": False,
+            "queued": False,
+            "error": "Magento sync is switched off in Magento Settings.",
+        }
+    try:
+        result = push_item_strict(item_code)
+        if (result or {}).get("success"):
+            # Magento now has this item's current data; a waiting row would only repeat it.
+            drop_tasks([product_key(item_code)])
+        return result
+    except TaskNoLongerApplies as exc:
+        return {"success": False, "queued": False, "error": str(exc)}
+    except TaskDeferred:
+        return {
+            "success": False,
+            "queued": False,
+            "error": f"Another push for '{item_code}' is still running. Try again in a minute.",
+        }
+    except MagentoAPIError as exc:
+        if exc.is_unavailable:
+            _enqueue_product_sync(item_code, mode="push")
+            return {"success": False, "queued": True, "error": str(exc)}
+        record_push_failure(item_code, exc)
+        return {"success": False, "queued": False, "error": str(exc)}
+    except Exception as exc:
+        record_push_failure(item_code, exc)
+        return {"success": False, "queued": False, "error": str(exc)}
 
 
 # A push normally takes seconds; the lock expires on its own if a worker dies
@@ -798,14 +800,17 @@ PUSH_LOCK_TTL_SECONDS = 300
 PUSH_LOCK_WAIT_SECONDS = 60
 
 
-def _push_item_to_magento(item_code):
+def push_item_strict(item_code, client=None):
     """
-    Push a single ERPNext Item to Magento (internal, no permission check).
+    Push a single ERPNext Item to Magento (no permission check).
 
-    Serialised per item: the save-triggered background job, the "Push to
-    Magento" button and the batch/retry syncs can all target the same item at
-    once. Running them in parallel makes both create the product in Magento
-    and race on inserting the Magento Product Map row.
+    Serialised per item: a queue send and the "Push to Magento" button can
+    target the same item at once, and running them in parallel makes both
+    create the product in Magento and race on the map row. Raises
+    TaskDeferred when another push holds the lock.
+
+    Raises on any Magento failure, TaskNoLongerApplies when the item should
+    not be pushed any more. Returns a result dict on success.
     """
     lock = None
     try:
@@ -819,21 +824,16 @@ def _push_item_to_magento(item_code):
     except Exception as e:
         # Never let a Redis hiccup block syncing; fall back to an unlocked push.
         frappe.logger("connector").warning(
-            f"push_item_to_magento: could not take push lock for '{item_code}': {e}"
+            f"push_item_strict: could not take push lock for '{item_code}': {e}"
         )
         lock = None
         acquired = True
 
     if not acquired:
-        message = (
-            f"Another push for '{item_code}' is still running. "
-            "Try again in a minute."
-        )
-        frappe.logger("connector").info(f"push_item_to_magento: {message}")
-        return {"success": False, "error": message}
+        raise TaskDeferred(60)
 
     try:
-        return _push_item_to_magento_unlocked(item_code)
+        return _push_strict_unlocked(item_code, client)
     finally:
         if lock is not None:
             try:
@@ -843,118 +843,95 @@ def _push_item_to_magento(item_code):
                 pass
 
 
-def _push_item_to_magento_unlocked(item_code):
-    """
-    The push itself; call via _push_item_to_magento() so it holds the item lock.
-    On success: resets the retry counter.
-    On failure: increments retry counter and records last_failed_at for backoff.
-    """
+def _push_strict_unlocked(item_code, client=None):
     if not _is_sync_enabled():
-        return
+        # Switched off mid-run: keep the row (nothing counted) for when it is back on.
+        raise TaskDeferred(300)
 
     if not item_code or not frappe.db.exists("Item", item_code):
-        # Item was deleted between enqueue and execution, or item_code is bogus.
-        # Don't raise — that would crash the worker and surface as a user error
-        # if anything ever calls this synchronously.
-        frappe.logger("connector").info(
-            f"push_item_to_magento: Item '{item_code}' no longer exists; skipping."
-        )
-        return
+        raise TaskNoLongerApplies(f"Item '{item_code}' no longer exists")
 
     doc = frappe.get_doc("Item", item_code)
 
     if doc.get("disabled"):
         # Disabled Items are never synced. If Magento still has them, remove.
         if _has_magento_map(item_code) or get_magento_product_id(item_code):
-            disable_in_magento(item_code)
-        return
+            disable_in_magento(item_code, strict=True)
+            return {"success": True, "disabled": True}
+        raise TaskNoLongerApplies("Item is disabled")
 
     if not doc.get("sync_to_magento"):
-        return
+        raise TaskNoLongerApplies("Sync to Magento is off for this Item")
 
     if not is_item_eligible_for_magento(doc.item_group, item_code):
-        return
+        raise TaskNoLongerApplies("Item's group is not synced to Magento")
 
     payload = _build_product_payload(doc)
+    client = client or MagentoClient()
 
     try:
-        client = MagentoClient()
+        existing_product = client.get_product(item_code)
+    except MagentoAPIError as e:
+        if e.status_code != 404:
+            raise
+        existing_product = None
 
-        try:
-            existing_product = client.get_product(item_code)
-        except MagentoAPIError as e:
-            if e.status_code != 404:
-                raise
-            existing_product = None
+    if existing_product:
+        # Only ERPNext-owned fields; Magento keeps everything else.
+        payload = _build_update_payload(doc, payload)
+        result = client.update_product(item_code, payload)
+    else:
+        result = client.create_product(payload)
 
-        if existing_product:
-            # Only ERPNext-owned fields; Magento keeps everything else.
-            payload = _build_update_payload(doc, payload)
-            result = client.update_product(item_code, payload)
-        else:
-            result = client.create_product(payload)
+    magento_product_id = result.get("id")
 
-        magento_product_id = result.get("id")
+    # Magento's 'name' is store-view scoped, so a store-specific PUT only updates
+    # that one store view. Push name + status to the 'all' scope so it is visible
+    # across every store view (price is globally scoped and doesn't need this).
+    client.update_product_global_scope(item_code, {
+        "name": doc.item_name,
+        "status": payload.get("status", 1),
+    }, strict=True)
 
-        # Success — persist map entry with reset retry counter
-        upsert_map(
-            item_code,
-            magento_product_id,
-            item_code,
-            status="Synced",
-            retry_count=0,
-            last_failed_at=None,
-        )
+    # If this item is a variant, link it to the configurable product in Magento
+    if doc.get("variant_of"):
+        _link_variant_to_configurable(client, doc.variant_of, doc.item_code, strict=True)
 
-        # Do not bump Item.modified — otherwise the item looks "edited since
-        # last sync" and the next batch re-selects the same SKUs forever,
-        # starving the rest of the catalog.
-        frappe.db.set_value(
-            "Item",
-            item_code,
-            {
-                "magento_product_id": magento_product_id,
-                "magento_last_synced_on": frappe.utils.now_datetime(),
-                "magento_sync_error": "",
-            },
-            update_modified=False,
-        )
-        frappe.db.commit()
+    # Only now has the whole change reached Magento.
+    upsert_map(item_code, magento_product_id, item_code, status="Synced")
 
-        create_log(
-            operation="Product Push",
-            status="Success",
-            doctype_name="Item",
-            document_name=item_code,
-            magento_id=magento_product_id,
-            request_payload=payload,
-            response_payload=result,
-        )
-
-        # Magento's 'name' is store-view scoped, so a store-specific PUT only updates
-        # that one store view. Push name + status to the 'all' scope so it is visible
-        # across every store view (price is globally scoped and doesn't need this).
-        client.update_product_global_scope(item_code, {
-            "name": doc.item_name,
-            "status": payload.get("status", 1),
-        })
-
-        # If this item is a variant, link it to the configurable product in Magento
-        if doc.get("variant_of"):
-            _link_variant_to_configurable(client, doc.variant_of, doc.item_code)
-
-        # Pull image and other data back from Magento into ERPNext
-        image_result = _pull_magento_data_for_item(client, item_code)
-
-        return {
-            "success": True,
+    # Do not bump Item.modified — otherwise the item looks "edited since
+    # last sync" and the next catch-up re-selects the same SKUs forever.
+    frappe.db.set_value(
+        "Item",
+        item_code,
+        {
             "magento_product_id": magento_product_id,
-            "image": image_result,
-        }
+            "magento_last_synced_on": frappe.utils.now_datetime(),
+            "magento_sync_error": "",
+        },
+        update_modified=False,
+    )
+    frappe.db.commit()
 
-    except (MagentoAPIError, Exception) as e:
-        _handle_push_failure(item_code, e, payload)
-        return {"success": False, "error": str(e)}
+    create_log(
+        operation="Product Push",
+        status="Success",
+        doctype_name="Item",
+        document_name=item_code,
+        magento_id=magento_product_id,
+        request_payload=payload,
+        response_payload=result,
+    )
+
+    # Pull image and other data back from Magento into ERPNext (best effort).
+    image_result = _pull_magento_data_for_item(client, item_code)
+
+    return {
+        "success": True,
+        "magento_product_id": magento_product_id,
+        "image": image_result,
+    }
 
 
 def _pull_magento_data_for_item(client, item_code):
@@ -1026,11 +1003,13 @@ def _pull_magento_data_for_item(client, item_code):
     return result
 
 
-def _link_variant_to_configurable(client, parent_item_code, variant_sku):
+def _link_variant_to_configurable(client, parent_item_code, variant_sku, strict=False):
     """
     Link a simple product (variant) to its configurable parent in Magento.
     parent_item_code = ERPNext template Item code (= Magento configurable SKU).
-    Skips if already linked; logs and continues on API errors (e.g. parent not synced yet).
+    Skips if already linked. With strict=True any failure is raised so the
+    queue retries the variant (templates are sent first); otherwise it is
+    logged and the push carries on.
     """
     try:
         children = client.get_configurable_children(parent_item_code)
@@ -1047,50 +1026,37 @@ def _link_variant_to_configurable(client, parent_item_code, variant_sku):
             f"Linked variant {variant_sku} to configurable {parent_item_code} in Magento."
         )
     except MagentoAPIError as e:
+        if strict:
+            raise
         # Parent may not exist yet, or already linked; don't fail the variant push
         frappe.logger("connector").warning(
             f"Could not link variant {variant_sku} to configurable {parent_item_code}: {e}"
         )
     except Exception as e:
+        if strict:
+            raise
         frappe.log_error(
             f"Link variant to configurable: {e}\n{frappe.get_traceback()}",
             "Connector: Link Variant to Configurable",
         )
 
 
-def _handle_push_failure(item_code, exc, payload=None):
+def record_push_failure(item_code, exc, payload=None):
     """
-    Record a failed sync attempt. Increments retry_count and sets last_failed_at
-    so the retry scheduler can calculate the correct backoff window.
+    Record a refused push: map status Failed, the error on the Item, and a
+    Failed sync log. Retry timing lives on the queue row, not here.
     """
     error_msg = str(exc)
-    is_api_error = isinstance(exc, MagentoAPIError)
-
-    if not is_api_error:
+    if not isinstance(exc, MagentoAPIError):
         frappe.log_error(frappe.get_traceback(), "Magento Product Sync Error")
 
-    # Read current retry count from map (may not exist yet for first-time failures)
-    current = frappe.db.get_value(
-        "Magento Product Map",
-        item_code,
-        ["retry_count", "magento_product_id"],
-        as_dict=True,
-    ) or {}
-    new_retry_count = (current.get("retry_count") or 0) + 1
-    now = frappe.utils.now_datetime()
+    current_id = frappe.db.get_value("Magento Product Map", item_code, "magento_product_id") or 0
+    upsert_map(item_code, current_id, item_code, status="Failed")
 
-    upsert_map(
-        item_code,
-        current.get("magento_product_id") or 0,
-        item_code,
-        status="Failed",
-        retry_count=new_retry_count,
-        last_failed_at=now,
-    )
-
-    frappe.db.set_value(
-        "Item", item_code, "magento_sync_error", error_msg[:500], update_modified=False
-    )
+    if frappe.db.exists("Item", item_code):
+        frappe.db.set_value(
+            "Item", item_code, "magento_sync_error", error_msg[:500], update_modified=False
+        )
     frappe.db.commit()
 
     create_log(
@@ -1104,147 +1070,8 @@ def _handle_push_failure(item_code, exc, payload=None):
 
 
 # ---------------------------------------------------------------------------
-# Batch processor (called by both full_product_sync and retry_failed_product_sync)
+# Scheduled: hourly catch-up (adds queue rows; the worker does the batching)
 # ---------------------------------------------------------------------------
-
-def _run_batch_product_sync(item_codes, time_budget_seconds=None):
-    """
-    Process a list of item_codes sequentially within a single background job.
-    Each item's failure is isolated — one bad item cannot stop the rest.
-
-    If `time_budget_seconds` is given, a deadline is computed from `time.monotonic()`
-    at the START of this call (in whichever worker process actually runs the
-    job — never computed by the enqueuing process, since `time.monotonic()`
-    is only guaranteed comparable within one machine/clock domain). Once that
-    budget is used up, processing stops immediately and the untouched
-    remainder is left for the caller to re-query and hand to the next chunk —
-    this is what keeps a run of slow/hanging Magento responses from ever
-    risking the job's hard RQ timeout (which would otherwise silently kill
-    the whole batch mid-item instead of cleanly continuing on the next run).
-    """
-    logger = frappe.logger("connector")
-    deadline = time.monotonic() + time_budget_seconds if time_budget_seconds else None
-    success = failed = 0
-    attempted = 0
-    for item_code in item_codes:
-        if deadline is not None and time.monotonic() > deadline:
-            logger.info(
-                f"_run_batch_product_sync: soft deadline reached after {attempted} item(s); "
-                f"{len(item_codes) - attempted} item(s) deferred to the next chunk."
-            )
-            break
-        attempted += 1
-        try:
-            _push_item_to_magento(item_code)
-            success += 1
-        except Exception as e:
-            failed += 1
-            frappe.log_error(
-                f"Batch sync failed for {item_code}: {e}",
-                "Connector Product Sync Batch",
-            )
-    logger.info(
-        f"_run_batch_product_sync: {success} ok, {failed} failed out of {attempted} attempted "
-        f"({len(item_codes)} in batch)."
-    )
-
-
-# ---------------------------------------------------------------------------
-# Scheduled: full catch-up sync (chunked: one job per chunk, reschedules next chunk)
-# ---------------------------------------------------------------------------
-
-# Job-id prefix — each chunk gets a unique id so the next chunk can be
-# enqueued while the current job is still finishing (deduplicate=True on a
-# shared id previously swallowed every follow-up chunk).
-FULL_SYNC_JOB_PREFIX = "magento_full_product_sync"
-FULL_SYNC_ACTIVE_KEY = "magento_full_product_sync_active"
-# Legacy constant kept for callers/tests that still reference the old name.
-FULL_SYNC_JOB_NAME = FULL_SYNC_JOB_PREFIX
-# Items per chunk — kept modest so Magento is never flooded in one job.
-FULL_SYNC_CHUNK_SIZE = BATCH_SIZE
-# Hard timeout per chunk job (seconds).
-FULL_SYNC_CHUNK_TIMEOUT = 1800
-# Stop taking new items this many seconds before the hard timeout, so a run of
-# slow items causes an early, clean handoff to the next chunk instead of a
-# mid-item kill by RQ's job timeout.
-FULL_SYNC_SOFT_DEADLINE_MARGIN = 300
-# Failed items with more consecutive failures than this are left to the
-# dedicated retry_failed_product_sync() backoff schedule instead of being
-# retried on every full-sync run.
-FULL_SYNC_MAX_RETRIES = MAX_RETRIES
-
-
-def _full_sync_chunk_job_id(chunk_no):
-    return f"{FULL_SYNC_JOB_PREFIX}_{int(chunk_no)}"
-
-
-def is_full_product_sync_running():
-    """True if any full-sync chunk is queued or currently executing."""
-    active = frappe.cache().get_value(FULL_SYNC_ACTIVE_KEY) or {}
-    chunk_no = int(active.get("next_chunk") or 0)
-    for n in range(max(0, chunk_no - 1), chunk_no + 2):
-        try:
-            if is_job_enqueued(_full_sync_chunk_job_id(n)):
-                return True
-        except Exception:
-            continue
-    # Also honour the legacy single job id from older builds.
-    try:
-        if is_job_enqueued(FULL_SYNC_JOB_PREFIX):
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _mark_full_sync_active(chunk_no, cursor=None):
-    payload = {
-        "next_chunk": int(chunk_no),
-        "updated_at": str(frappe.utils.now_datetime()),
-    }
-    if cursor is not None:
-        payload["cursor"] = cursor
-    else:
-        existing = frappe.cache().get_value(FULL_SYNC_ACTIVE_KEY) or {}
-        if existing.get("cursor"):
-            payload["cursor"] = existing["cursor"]
-    frappe.cache().set_value(
-        FULL_SYNC_ACTIVE_KEY,
-        payload,
-        expires_in_sec=FULL_SYNC_CHUNK_TIMEOUT * 4,
-    )
-
-
-def _clear_full_sync_active():
-    frappe.cache().delete_value(FULL_SYNC_ACTIVE_KEY)
-
-
-def _full_sync_cursor():
-    active = frappe.cache().get_value(FULL_SYNC_ACTIVE_KEY) or {}
-    return active.get("cursor") or ""
-
-
-def _rotate_from_cursor(item_codes, cursor):
-    """
-    Start after `cursor` so each chunk advances through the backlog instead of
-    always re-taking the same first N codes (templates / early alphabet).
-    Wraps around when the cursor is at/past the end.
-    """
-    if not item_codes or not cursor:
-        return list(item_codes)
-    try:
-        idx = item_codes.index(cursor)
-    except ValueError:
-        # Cursor dropped out (synced/disabled) — resume at first code after it.
-        for i, code in enumerate(item_codes):
-            if code > cursor:
-                return item_codes[i:] + item_codes[:i]
-        return list(item_codes)
-    nxt = idx + 1
-    if nxt >= len(item_codes):
-        return list(item_codes)
-    return item_codes[nxt:] + item_codes[:nxt]
-
 
 def _as_datetime(value):
     """Normalize DB/datetime values for reliable modified-vs-synced comparisons."""
@@ -1258,38 +1085,23 @@ def _as_datetime(value):
         return value
 
 
-def _enqueue_full_sync_chunk(chunk_no=0):
-    _mark_full_sync_active(chunk_no)
-    frappe.enqueue(
-        "connector.sync.product_sync.run_full_product_sync_chunk",
-        queue="long",
-        timeout=FULL_SYNC_CHUNK_TIMEOUT,
-        job_id=_full_sync_chunk_job_id(chunk_no),
-        deduplicate=True,
-        enqueue_after_commit=True,
-        chunk_no=int(chunk_no),
-    )
-
-
 def _get_items_needing_full_sync():
     """
-    Return sorted list of item codes that still need a bulk push, restricted
-    to the Item Groups configured in "Item Groups to Sync" (Magento Settings)
+    Return sorted list of item codes that still need a push, restricted to
+    the Item Groups configured in "Item Groups to Sync" (Magento Settings)
     and, for "Selected Items Only" groups, to the hand-picked items.
 
     An item needs syncing if:
       - it has no Magento Product Map row yet (never synced), or
       - its map status is "Pending" (checked — not found in Magento), or
-      - its map status is "Failed" and it hasn't exhausted retries yet
-        (next attempt: if it now succeeds, its status becomes "Synced" and
-        it's skipped on subsequent runs), or
+      - its map status is "Failed", or
       - its map status is "Synced" but the item was edited in ERPNext since
         the last successful sync (keeps ERPNext as the source of truth).
 
     Items already "Synced" with no changes since — whether that map entry
     came from a real push or from "Rebuild Product Maps" — are skipped, so
-    this tool complements the rebuild tool instead of re-pushing everything
-    it just restored.
+    this complements the rebuild tool instead of re-pushing everything it
+    just restored. Templates sort before variants.
     """
     items = get_eligible_item_rows(
         {"sync_to_magento": 1, "disabled": 0},
@@ -1304,7 +1116,7 @@ def _get_items_needing_full_sync():
         for row in frappe.get_all(
             "Magento Product Map",
             filters={"item_code": ["in", item_codes]},
-            fields=["item_code", "sync_status", "retry_count", "last_synced_on"],
+            fields=["item_code", "sync_status", "last_synced_on"],
         )
     }
 
@@ -1314,14 +1126,8 @@ def _get_items_needing_full_sync():
         map_row = map_rows.get(item_code)
         status = (map_row or {}).get("sync_status")
 
-        if status == "Failed":
-            if (map_row.get("retry_count") or 0) > FULL_SYNC_MAX_RETRIES:
-                continue  # exhausted — left to a manual retry or item re-save
-            to_sync.append(item_code)
-            continue
-
         if status != "Synced":
-            # No map row yet, or "Pending" (checked, not found in Magento).
+            # No map row yet, "Pending" or "Failed".
             to_sync.append(item_code)
             continue
 
@@ -1340,186 +1146,98 @@ def _get_items_needing_full_sync():
     return to_sync
 
 
-def run_full_product_sync_chunk(chunk_no=0):
-    """
-    Process one chunk of items needing sync, then enqueue the next chunk if
-    more remain. Uses a rotating cursor so each chunk advances through the
-    backlog instead of re-processing the same first N items every time.
-
-    Re-queries the "needs sync" list after processing so items that succeeded
-    (now "Synced") drop out, Failed items stay eligible (up to the retry cap),
-    and soft-deadline leftovers are picked up later in the rotation.
-    """
-    if not _is_sync_enabled():
-        _clear_full_sync_active()
-        return
-
-    chunk_no = int(chunk_no or 0)
-    _mark_full_sync_active(chunk_no)
-
-    to_sync = _get_items_needing_full_sync()
-    if not to_sync:
-        frappe.logger("connector").info("run_full_product_sync_chunk: nothing needs syncing.")
-        _clear_full_sync_active()
-        return
-
-    ordered = _rotate_from_cursor(to_sync, _full_sync_cursor())
-    chunk = ordered[:FULL_SYNC_CHUNK_SIZE]
-    time_budget = FULL_SYNC_CHUNK_TIMEOUT - FULL_SYNC_SOFT_DEADLINE_MARGIN
-
-    frappe.logger("connector").info(
-        f"run_full_product_sync_chunk: chunk={chunk_no} processing up to {len(chunk)} item(s) "
-        f"starting after cursor={_full_sync_cursor()!r} "
-        f"({len(to_sync) - len(chunk)} more after this chunk)."
-    )
-    try:
-        _run_batch_product_sync(chunk, time_budget_seconds=time_budget)
-    except Exception:
-        # Never let one bad chunk silently stop the rest of the backlog.
-        frappe.log_error(frappe.get_traceback(), "Connector Full Product Sync Chunk")
-
-    # Advance cursor to the last item we attempted so the next chunk moves on.
-    if chunk:
-        _mark_full_sync_active(chunk_no, cursor=chunk[-1])
-
-    remaining = len(_get_items_needing_full_sync())
-    if remaining > 0:
-        next_chunk = chunk_no + 1
-        _enqueue_full_sync_chunk(next_chunk)
-        frappe.logger("connector").info(
-            f"run_full_product_sync_chunk: enqueued chunk {next_chunk} "
-            f"({remaining} item(s) left, cursor={chunk[-1] if chunk else ''!r})."
-        )
-    else:
-        _clear_full_sync_active()
-        frappe.logger("connector").info("run_full_product_sync_chunk: full sync complete.")
-
-
 def full_product_sync():
     """
-    Enqueue one chunk job to start (or continue) the catch-up sync. That job
-    processes a fixed batch of Pending / Failed / unsynced items, then enqueues
-    the next chunk if more remain. At most one chunk runs at a time.
+    Hourly catch-up (and "Sync All Products Now"): add a queue row for every
+    item that needs a push and has no row yet. Rows already waiting — even On
+    Hold or Needs Attention — are left alone; a real edit to the Item resets
+    its row through the save hook. Returns the number of rows added.
     """
     if not _is_sync_enabled():
-        return
-
-    if is_full_product_sync_running():
-        frappe.logger("connector").info(
-            "full_product_sync: a chunk job is already queued/running; skipping kickoff."
-        )
-        return
+        return 0
 
     to_sync = _get_items_needing_full_sync()
     if not to_sync:
         frappe.logger("connector").info("full_product_sync: nothing needs syncing.")
-        _clear_full_sync_active()
-        return
+        return 0
 
-    # Fresh kickoff — clear any stale cursor so we start from the top once,
-    # then rotation advances through the full backlog across chunks.
-    _clear_full_sync_active()
-    _enqueue_full_sync_chunk(0)
+    templates = set(
+        frappe.get_all(
+            "Item",
+            filters={"name": ["in", to_sync], "has_variants": 1},
+            pluck="name",
+        ) or []
+    )
+    entries = [(code, product_key(code), code in templates) for code in to_sync]
+    added = enqueue_scheduled_bulk("Product Push", "Item", entries)
+    kick_worker()
     frappe.logger("connector").info(
-        f"full_product_sync: enqueued chunk 0 ({len(to_sync)} item(s) total need syncing)."
+        f"full_product_sync: {len(to_sync)} item(s) need syncing; {added} new queue row(s)."
+    )
+    return added
+
+
+# ---------------------------------------------------------------------------
+# Queue handlers
+# ---------------------------------------------------------------------------
+
+def _send_product_push(row, client):
+    push_item_strict(row["reference_name"], client)
+
+
+def _on_product_push_rejected(row, exc):
+    record_push_failure(row["reference_name"], exc)
+
+
+def _send_product_disable(row, client):
+    disable_in_magento(row["reference_name"], strict=True)
+
+
+def _send_product_remove(row, client):
+    item_code = row["reference_name"]
+    item = frappe.db.get_value(
+        "Item", item_code, ["disabled", "sync_to_magento", "item_group"], as_dict=True
+    )
+    if (
+        item
+        and not item.get("disabled")
+        and item.get("sync_to_magento")
+        and is_item_eligible_for_magento(item.get("item_group"), item_code)
+    ):
+        raise TaskNoLongerApplies("Sync to Magento was switched back on for this Item")
+    details = row.get("details") or {}
+    remove_from_magento(
+        item_code,
+        details.get("magento_product_id"),
+        details.get("magento_sku"),
+        strict=True,
     )
 
 
 # ---------------------------------------------------------------------------
-# Scheduled: retry failed + pending products (every 30 minutes)
+# Legacy job targets (remove one release after the sync-queue deploy)
 # ---------------------------------------------------------------------------
+# RQ jobs queued before the deploy still name these functions. They now only
+# hand the work to the sync queue, so nothing queued at deploy time is lost.
 
-def retry_failed_product_sync():
-    """
-    Batch catch-up against Magento Product Map:
-      1. 'Failed' rows whose exponential backoff window has expired
-      2. 'Pending' rows (never successfully pushed) — no backoff, just queue
-
-    Items that have exceeded MAX_RETRIES are skipped until they are explicitly
-    re-saved or manually triggered. Batch size is capped so Magento is never
-    flooded; leftovers are picked up on the next 30-minute run.
-    """
-    if not _is_sync_enabled():
-        return
-
-    failed_maps = frappe.get_all(
-        "Magento Product Map",
-        filters={"sync_status": "Failed"},
-        fields=["item_code", "retry_count", "last_failed_at"],
-    )
-    pending_maps = frappe.get_all(
-        "Magento Product Map",
-        filters={"sync_status": "Pending"},
-        fields=["item_code"],
-        order_by="modified asc",
-        limit_page_length=BATCH_SIZE,
-    )
-
-    now = frappe.utils.now_datetime()
-    due = []
-
-    for m in failed_maps:
-        retry_count = m.get("retry_count") or 0
-
-        if retry_count > MAX_RETRIES:
-            continue  # exhausted — wait for a manual trigger
-
-        last_failed = m.get("last_failed_at")
-        if last_failed:
-            wait = _backoff_minutes(retry_count)
-            next_retry = frappe.utils.add_to_date(last_failed, minutes=wait)
-            if now < next_retry:
-                continue  # still within the backoff window
-
-        due.append(m["item_code"])
-
-    # Pending first so never-pushed products are not starved behind failures.
-    for m in pending_maps:
-        code = m["item_code"]
-        if code not in due:
-            due.insert(0, code)
-
-    if not due:
-        return
-
-    # Only retry items that still want to be synced, are enabled, and are still
-    # within an allowed Item Group — a group removed from "Item Groups to Sync"
-    # after an item failed should stop being retried, not loop forever.
-    # Disabled items are handled by cleanup_disabled_items_from_magento().
-    # "Selected Items Only" groups likewise drop items that were un-picked.
-    valid = {
-        row["item_code"]
-        for row in get_eligible_item_rows(
-            {"item_code": ["in", due], "sync_to_magento": 1, "disabled": 0},
-            ["item_code"],
-        )
-    }
-    due = [c for c in due if c in valid]
-
-    if not due:
-        return
-
-    # Cap the batch so a large backlog of failed/pending items can't overload
-    # the system in one job — remaining items are simply picked up on the next
-    # 30-minute run.
-    due = due[:BATCH_SIZE]
-
-    # Run retries in a single long-queue job so the scheduler task returns within
-    # its 300s limit; the actual work uses BATCH_JOB_TIMEOUT (e.g. 900s). A soft
-    # deadline (margin below the hard timeout) keeps a run of slow/hanging
-    # Magento responses from risking a mid-item kill of the whole batch.
-    frappe.enqueue(
-        "connector.sync.product_sync._run_batch_product_sync",
-        queue="long",
-        timeout=BATCH_JOB_TIMEOUT,
-        job_id="magento_retry_failed_sync",
-        deduplicate=True,
-        enqueue_after_commit=True,
-        item_codes=due,
-        time_budget_seconds=BATCH_JOB_TIMEOUT - 120,
-    )
-    frappe.logger("connector").info(
-        f"retry_failed_product_sync: enqueued {len(due)} Pending/Failed item(s) for retry."
-    )
+def _push_item_to_magento(item_code):
+    _enqueue_product_sync(item_code, mode="push")
 
 
+def _run_batch_product_sync(item_codes, time_budget_seconds=None):
+    for item_code in item_codes or []:
+        _enqueue_product_sync(item_code, mode="push")
+
+
+def _run_batch_disabled_cleanup(item_codes):
+    for item_code in item_codes or []:
+        _enqueue_product_sync(item_code, mode="disable")
+
+
+def run_full_product_sync_chunk(chunk_no=0):
+    full_product_sync()
+
+
+register_handler("Product Push", _send_product_push, _on_product_push_rejected)
+register_handler("Product Disable", _send_product_disable)
+register_handler("Product Remove", _send_product_remove)
