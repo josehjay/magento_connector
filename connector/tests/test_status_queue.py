@@ -213,6 +213,31 @@ class TestHandlers(unittest.TestCase):
             for c in mock_frappe.db.set_value.call_args_list:
                 self.assertNotIn("magento_order_status", c.args, closed)
 
+    def test_status_comment_only_unless_order_is_new_or_processing(self, mock_frappe, mock_map, mock_log):
+        from connector.sync.status_sync import send_order_status
+        for state, status in (("holded", "holded"), ("pending_payment", "pending_payment"),
+                              ("payment_review", "fraud"), ("new", "custom_review")):
+            mock_frappe.reset_mock()
+            mock_map.reset_mock()
+            self._docstatus(mock_frappe, 1)
+            client = _client({"state": state, "status": status})
+
+            send_order_status(_row("Order Status"), client)
+
+            client.add_order_comment.assert_called_once_with(77, "c")
+            client.update_order_status.assert_not_called()
+            mock_map.assert_not_called()
+
+    def test_status_update_allowed_for_new_pending_or_processing(self, mock_frappe, mock_map, mock_log):
+        from connector.sync.status_sync import send_order_status
+        for state, status in (("new", "pending"), ("processing", "processing")):
+            self._docstatus(mock_frappe, 1)
+            client = _client({"state": state, "status": status})
+
+            send_order_status(_row("Order Status"), client)
+
+            client.update_order_status.assert_called_once()
+
     def test_status_sets_processing_for_open_order(self, mock_frappe, mock_map, mock_log):
         from connector.sync.status_sync import send_order_status
         self._docstatus(mock_frappe, 1)

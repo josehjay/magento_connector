@@ -44,6 +44,11 @@ _is_sync_enabled = is_magento_sync_enabled
 # Magento order states/statuses that must never be moved back to processing.
 CLOSED_STATES = ("complete", "closed", "canceled")
 
+# The status is only moved to "processing" from these; any other state
+# (on hold, pending payment, payment review, custom states) gets the comment only.
+OPEN_STATES = ("new", "processing")
+OPEN_STATUSES = ("pending", "processing")
+
 
 def _queue_order_task(task_type, so_name, magento_order_id, comment, source_doctype,
                       source_name, expect_docstatus):
@@ -237,6 +242,14 @@ def _order_closed(order):
     return state in CLOSED_STATES or status in CLOSED_STATES
 
 
+def _may_set_processing(order):
+    state = (order.get("state") or "").strip().lower()
+    status = (order.get("status") or "").strip().lower()
+    if state and state not in OPEN_STATES:
+        return False
+    return status in OPEN_STATUSES
+
+
 def _log_success(row, payload):
     create_log(
         operation="Status Sync",
@@ -277,7 +290,9 @@ def send_order_status(row, client):
     """
     Order Status row: set the Magento order to "processing" with a comment.
     Reads the order first: an already-posted comment is not posted again, and
-    a completed / closed / cancelled order only gets the comment.
+    only an order Magento still shows as new/pending (or processing) has its
+    status changed — every other order (complete, closed, cancelled, on hold,
+    pending payment, ...) only gets the comment.
     """
     _check_source(row)
     details = row["details"]
@@ -292,7 +307,7 @@ def send_order_status(row, client):
         _log_success(row, {"already_sent": True, "comment": comment[:200]})
         return
 
-    if _order_closed(order):
+    if not _may_set_processing(order):
         client.add_order_comment(order_id, comment)
         _log_success(row, {
             "comment_only": True,
