@@ -248,6 +248,21 @@ Only one row is kept per item for products, stock and attributes: saving an item
 
 All three are System Manager only.
 
+### Resync failed changes from the Sync Log
+
+For changes that failed before the queue existed (or any failure you want to send again): open **Magento Sync Log**, filter **Status = Failed**, tick the logs, then **Actions → Resync**. Each change is rebuilt from the current ERPNext data and added to the queue; a summary shows how many were queued and why any were skipped.
+
+| Failed log | What Resync queues |
+|---|---|
+| Product Push / Disable in Magento | The push or disable for that Item |
+| Remove from Magento | The removal, using the Magento product id in the log (dropped if the Item is active and synced again) |
+| Inventory Push (one item) | A stock push with the current quantity |
+| Attribute Map | The attribute value sync |
+| Status Sync | The updates for that Sales Order and its Delivery Notes and Sales Invoices; anything already in Magento's order history is skipped |
+| Order Pull, Image Sync, Customer Sync and other incoming syncs | Nothing — they are not sent to Magento by the queue |
+
+An order is only moved to "processing" if Magento still shows it as new or pending; any other order (on hold, pending payment, complete, ...) only gets the comment.
+
 ### Deploying this version
 
 1. `bench --site <site> migrate` — creates the Magento Sync Queue doctype and the new Magento Settings fields.

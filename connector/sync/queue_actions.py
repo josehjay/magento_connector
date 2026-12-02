@@ -163,3 +163,100 @@ def get_queue_summary():
         "down_reason": (outage or {}).get("reason") or "",
         "retry_hours": sq.retry_window_hours(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Resync from the Magento Sync Log (list → select failed logs → Actions → Resync)
+# ---------------------------------------------------------------------------
+
+def _resync_log(log, seen_orders):
+    """Queue the change behind one failed log. Returns (rows_queued, skip_reason)."""
+    from connector.sync import attribute_sync, product_sync, status_sync
+
+    operation = log.get("operation") or ""
+    doctype = log.get("doctype_name") or ""
+    document = (log.get("document_name") or "").strip()
+
+    if log.get("status") != "Failed":
+        return 0, "Only failed logs can be resynced."
+
+    item_operations = ("Product Push", "Disable in Magento", "Remove from Magento", "Inventory Push")
+    if operation in item_operations and (doctype != "Item" or not document):
+        return 0, "The log does not name one document to resync."
+
+    if operation in ("Product Push", "Disable in Magento", "Inventory Push"):
+        if not frappe.db.exists("Item", document):
+            return 0, f"Item {document} no longer exists."
+        if operation == "Product Push":
+            product_sync._enqueue_product_sync(document, mode="push")
+        elif operation == "Disable in Magento":
+            product_sync._enqueue_product_sync(document, mode="disable")
+        else:
+            sq.enqueue_task("Stock Push", "Item", document, replace_key=product_sync.stock_key(document))
+        return 1, None
+
+    if operation == "Remove from Magento":
+        magento_id = str(log.get("magento_id") or "").strip()
+        if not magento_id.isdigit():
+            return 0, "No Magento product id in the log, so the product cannot be found again."
+        product_sync._enqueue_product_sync(
+            document,
+            mode="remove",
+            details={"magento_product_id": int(magento_id), "magento_sku": document},
+        )
+        return 1, None
+
+    if operation == "Attribute Map":
+        if doctype != "Item Attribute" or not document:
+            return 0, "The log does not name one document to resync."
+        sq.enqueue_task(
+            "Attribute Values", "Item Attribute", document,
+            replace_key=attribute_sync.attribute_key(document),
+        )
+        return 1, None
+
+    if operation == "Status Sync":
+        if doctype != "Sales Order" or not document:
+            return 0, "The log does not name one document to resync."
+        if document in seen_orders:
+            return 0, None
+        seen_orders.add(document)
+        queued = status_sync.queue_order_updates_for_sales_order(document)
+        if not queued:
+            return 0, f"Every update for {document} has already reached Magento or is already waiting."
+        return queued, None
+
+    return 0, f"{operation or 'This'} changes are not sent to Magento through the sync queue."
+
+
+@frappe.whitelist()
+def resync_from_logs(names):
+    """
+    Put the changes behind the selected failed Magento Sync Logs back into
+    the sync queue. Returns {"queued": rows, "skipped": [{log, document, reason}]}.
+    """
+    require_admin()
+    names = _names(names)
+    if not names:
+        return {"queued": 0, "skipped": []}
+
+    logs = frappe.get_all(
+        "Magento Sync Log",
+        filters={"name": ["in", names]},
+        fields=["name", "operation", "status", "doctype_name", "document_name", "magento_id"],
+    ) or []
+
+    queued = 0
+    skipped = []
+    seen_orders = set()
+    for log in logs:
+        count, reason = _resync_log(log, seen_orders)
+        queued += count
+        if reason:
+            skipped.append({"log": log["name"], "document": log.get("document_name") or "", "reason": reason})
+
+    frappe.db.commit()
+    if queued:
+        sq.kick_worker()
+    return {"queued": queued, "skipped": skipped}
+

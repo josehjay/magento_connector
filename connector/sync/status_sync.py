@@ -30,7 +30,7 @@ import frappe
 from connector.api.magento_client import MagentoAPIError
 from connector.connector.doctype.magento_sync_log.magento_sync_log import create_log
 from connector.sync.queue_worker import TaskNoLongerApplies, register_handler
-from connector.sync.sync_queue import QUEUE, enqueue_task, is_claim_fresh
+from connector.sync.sync_queue import ORDER_TASKS, QUEUE, enqueue_task, is_claim_fresh
 from connector.utils import is_magento_enabled, is_magento_sync_enabled
 
 
@@ -369,6 +369,90 @@ def send_order_cancel(row, client):
 register_handler("Order Status", send_order_status, _log_status_failure)
 register_handler("Order Comment", send_order_comment, _log_status_failure)
 register_handler("Order Cancel", send_order_cancel, _log_status_failure)
+
+
+# ── Resync from a failed Status Sync log ───────────────────────────────────
+#
+# A failed Status Sync log names only the Sales Order, not which update
+# failed (and never stored the comment). Resync rebuilds the updates from the
+# documents: the Sales Order itself and its submitted/cancelled Delivery Notes
+# and Sales Invoices queue the row their hook would have queued. The handlers
+# make this safe to repeat: they read Magento's history (no duplicate
+# comments), drop updates whose document changed since, and only move an
+# order to processing from new/pending.
+
+# Sales Order statuses that prove its submit already reached Magento.
+_SUBMIT_DONE = ("processing", "complete", "closed", "canceled")
+
+
+def _waiting_order_sources():
+    """(source_doctype, source_name, expect_docstatus) of order rows already in the queue."""
+    waiting = set()
+    for row in frappe.get_all(QUEUE, filters={"task_type": ["in", list(ORDER_TASKS)]}, fields=["details"]) or []:
+        try:
+            details = json.loads(row.get("details") or "{}")
+        except (TypeError, ValueError):
+            continue
+        waiting.add((details.get("source_doctype"), details.get("source_name"), details.get("expect_docstatus")))
+    return waiting
+
+
+def _documents_for_sales_order(doctype, child, link_field, sales_order):
+    return frappe.db.sql(
+        f"""
+        SELECT DISTINCT d.name, d.docstatus, d.modified
+        FROM `tab{doctype}` d
+        INNER JOIN `tab{child}` i ON i.parent = d.name
+        WHERE i.{link_field} = %(sales_order)s
+          AND d.docstatus IN (1, 2)
+        """,
+        {"sales_order": sales_order},
+        as_dict=True,
+    ) or []
+
+
+def queue_order_updates_for_sales_order(sales_order):
+    """
+    Queue the order updates of one Magento Sales Order and its Delivery Notes
+    and Sales Invoices (oldest first). Returns how many documents were queued.
+    """
+    so = frappe.db.get_value(
+        "Sales Order", sales_order,
+        ["name", "docstatus", "modified", "magento_order_id", "magento_order_status"],
+        as_dict=True,
+    )
+    if not so or not so.get("magento_order_id"):
+        return 0
+
+    found = []
+    mirrored = (so.get("magento_order_status") or "").strip().lower()
+    if so["docstatus"] == 1 and mirrored not in _SUBMIT_DONE:
+        found.append((so["modified"], "Sales Order", so["name"], 1))
+    elif so["docstatus"] == 2 and mirrored != "canceled":
+        found.append((so["modified"], "Sales Order", so["name"], 2))
+
+    for doctype, child, link_field in (
+        ("Delivery Note", "Delivery Note Item", "against_sales_order"),
+        ("Sales Invoice", "Sales Invoice Item", "sales_order"),
+    ):
+        for doc in _documents_for_sales_order(doctype, child, link_field, sales_order):
+            found.append((doc["modified"], doctype, doc["name"], int(doc["docstatus"])))
+
+    waiting = _waiting_order_sources()
+    found = [f for f in found if (f[1], f[2], f[3]) not in waiting]
+    found.sort(key=lambda f: f[0])
+
+    hooks = {
+        ("Sales Order", 1): on_sales_order_submit,
+        ("Sales Order", 2): on_sales_order_cancel,
+        ("Delivery Note", 1): on_delivery_note_submit,
+        ("Delivery Note", 2): on_delivery_note_cancel,
+        ("Sales Invoice", 1): on_sales_invoice_submit,
+        ("Sales Invoice", 2): on_sales_invoice_cancel,
+    }
+    for _modified, doctype, name, docstatus in found:
+        hooks[(doctype, docstatus)](frappe.get_doc(doctype, name), "resync")
+    return len(found)
 
 
 # ── Legacy job targets (remove one release after the sync-queue deploy) ──

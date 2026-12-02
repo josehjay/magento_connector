@@ -182,6 +182,95 @@ class TestSummary(ActionsCase):
         self.assertEqual(summary["down_reason"], "")
 
 
+def _log(name, operation, document_name, doctype_name="Item", status="Failed", magento_id=""):
+    return {"name": name, "operation": operation, "status": status, "doctype_name": doctype_name,
+            "document_name": document_name, "magento_id": magento_id}
+
+
+class TestResyncFromLogs(ActionsCase):
+
+    def setUp(self):
+        super().setUp()
+        self.enqueue_product = self._start(patch("connector.sync.product_sync._enqueue_product_sync"))
+        self.queue_orders = self._start(patch("connector.sync.status_sync.queue_order_updates_for_sales_order",
+                                              return_value=2))
+        self.frappe.db.exists.return_value = True
+
+    def _run(self, *logs):
+        self.frappe.get_all.return_value = [dict(l) for l in logs]
+        return self.qa.resync_from_logs([l["name"] for l in logs])
+
+    def test_each_operation_becomes_the_right_queue_row(self):
+        result = self._run(
+            _log("L1", "Product Push", "ITEM-1"),
+            _log("L2", "Disable in Magento", "ITEM-2"),
+            _log("L3", "Remove from Magento", "ITEM-3", magento_id="55"),
+            _log("L4", "Inventory Push", "ITEM-4", magento_id="SKU-4"),
+            _log("L5", "Attribute Map", "Size", doctype_name="Item Attribute", magento_id="size"),
+            _log("L6", "Status Sync", "SO-1", doctype_name="Sales Order", magento_id="77"),
+        )
+
+        self.assertEqual([(c.args, c.kwargs) for c in self.enqueue_product.call_args_list], [
+            (("ITEM-1",), {"mode": "push"}),
+            (("ITEM-2",), {"mode": "disable"}),
+            (("ITEM-3",), {"mode": "remove", "details": {"magento_product_id": 55, "magento_sku": "ITEM-3"}}),
+        ])
+        enqueued = [(c.args, c.kwargs.get("replace_key")) for c in self.sq.enqueue_task.call_args_list]
+        self.assertEqual(enqueued, [
+            (("Stock Push", "Item", "ITEM-4"), "stock:ITEM-4"),
+            (("Attribute Values", "Item Attribute", "Size"), "attribute:Size"),
+        ])
+        self.queue_orders.assert_called_once_with("SO-1")
+        self.assertEqual(result["queued"], 7)
+        self.assertEqual(result["skipped"], [])
+        self.frappe.db.commit.assert_called()
+        self.sq.kick_worker.assert_called()
+
+    def test_unsupported_and_non_failed_logs_are_skipped_with_a_reason(self):
+        result = self._run(
+            _log("L1", "Order Pull", "100001", doctype_name="Sales Order"),
+            _log("L2", "Product Push", "ITEM-1", status="Success"),
+            _log("L3", "Inventory Push", "Bulk Sync", doctype_name="Bin"),
+            _log("L4", "Product Push", ""),
+            _log("L5", "Remove from Magento", "ITEM-9", magento_id=""),
+        )
+
+        self.assertEqual(result["queued"], 0)
+        reasons = {s["log"]: s["reason"] for s in result["skipped"]}
+        self.assertEqual(set(reasons), {"L1", "L2", "L3", "L4", "L5"})
+        self.assertIn("not sent to Magento", reasons["L1"])
+        self.assertIn("Only failed logs", reasons["L2"])
+        self.assertIn("does not name one document", reasons["L3"])
+        self.assertIn("does not name one document", reasons["L4"])
+        self.assertIn("No Magento product id", reasons["L5"])
+        self.enqueue_product.assert_not_called()
+
+    def test_item_that_no_longer_exists_is_skipped(self):
+        self.frappe.db.exists.return_value = False
+        result = self._run(_log("L1", "Product Push", "GONE"))
+        self.assertEqual(result["queued"], 0)
+        self.assertIn("no longer exists", result["skipped"][0]["reason"])
+
+    def test_one_sales_order_selected_through_several_logs_is_queued_once(self):
+        result = self._run(
+            _log("L1", "Status Sync", "SO-1", doctype_name="Sales Order"),
+            _log("L2", "Status Sync", "SO-1", doctype_name="Sales Order"),
+        )
+        self.queue_orders.assert_called_once_with("SO-1")
+        self.assertEqual(result["queued"], 2)
+
+    def test_sales_order_with_nothing_to_resend_is_reported(self):
+        self.queue_orders.return_value = 0
+        result = self._run(_log("L1", "Status Sync", "SO-1", doctype_name="Sales Order"))
+        self.assertIn("already reached Magento", result["skipped"][0]["reason"])
+
+    def test_accepts_json_string_and_empty_selection(self):
+        self.assertEqual(self.qa.resync_from_logs("[]"), {"queued": 0, "skipped": []})
+        self.frappe.get_all.return_value = []
+        self.qa.resync_from_logs('["L1"]')
+        self.assertEqual(self.frappe.get_all.call_args.kwargs["filters"], {"name": ["in", ["L1"]]})
+
+
 class TestGuards(ActionsCase):
 
     def test_queue_actions_require_admin(self):
@@ -191,6 +280,7 @@ class TestGuards(ActionsCase):
             lambda: self.qa.retry_rows(["a"]),
             lambda: self.qa.discard_rows(["a"]),
             lambda: self.qa.get_queue_summary(),
+            lambda: self.qa.resync_from_logs(["L1"]),
         ):
             with self.assertRaises(PermissionError):
                 call()

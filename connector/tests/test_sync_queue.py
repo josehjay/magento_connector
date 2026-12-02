@@ -574,6 +574,12 @@ class TestDeskFiles(unittest.TestCase):
         self.assertIn("connector.sync.queue_actions.sync_now", js)
         self.assertIn("/app/magento-sync-queue", js)
 
+    def test_sync_log_list_offers_resync_action(self):
+        js = self._read("connector", "doctype", "magento_sync_log", "magento_sync_log_list.js")
+        self.assertIn("add_action_item", js)
+        self.assertIn('__("Resync")', js)
+        self.assertIn("connector.sync.queue_actions.resync_from_logs", js)
+
 
 if __name__ == "__main__":
     unittest.main()

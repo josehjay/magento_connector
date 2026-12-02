@@ -339,6 +339,94 @@ class TestHandlers(unittest.TestCase):
         self.assertIn("400", kwargs["error_message"])
 
 
+import datetime as _dt
+
+_BASE = _dt.datetime(2026, 12, 1, 9, 0, 0)
+
+
+class TestQueueOrderUpdatesForSalesOrder(unittest.TestCase):
+    """Resync of a failed Status Sync log: rebuild that Sales Order's order updates."""
+
+    HOOKS = ("on_sales_order_submit", "on_sales_order_cancel", "on_delivery_note_submit",
+             "on_delivery_note_cancel", "on_sales_invoice_submit", "on_sales_invoice_cancel")
+
+    def setUp(self):
+        self.calls = []
+        for name in self.HOOKS:
+            p = patch(f"connector.sync.status_sync.{name}",
+                      side_effect=lambda doc, method, _n=name: self.calls.append((_n, doc.name, method)))
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch("connector.sync.status_sync.frappe")
+        self.frappe = p.start()
+        self.addCleanup(p.stop)
+        self.frappe.get_doc.side_effect = lambda doctype, name: _doc(name, doctype=doctype)
+
+    def _wire(self, so, dns=(), sis=(), waiting=()):
+        self.frappe.db.get_value.return_value = so
+        self.frappe.get_all.return_value = list(waiting)
+
+        def sql(query, values=None, as_dict=False):
+            if "`tabDelivery Note`" in query:
+                return [dict(r) for r in dns]
+            if "`tabSales Invoice`" in query:
+                return [dict(r) for r in sis]
+            raise AssertionError(query)
+        self.frappe.db.sql.side_effect = sql
+
+    def _so(self, **kw):
+        so = {"name": "SO-1", "docstatus": 1, "modified": _BASE, "magento_order_id": "77",
+              "magento_order_status": ""}
+        so.update(kw)
+        return so
+
+    def test_queues_the_order_and_its_documents_oldest_first(self):
+        from connector.sync.status_sync import queue_order_updates_for_sales_order
+        self._wire(
+            self._so(),
+            dns=[{"name": "DN-1", "docstatus": 1, "modified": _BASE + _dt.timedelta(days=1)}],
+            sis=[{"name": "SI-1", "docstatus": 2, "modified": _BASE - _dt.timedelta(hours=1)}],
+        )
+
+        self.assertEqual(queue_order_updates_for_sales_order("SO-1"), 3)
+        self.assertEqual(self.calls, [
+            ("on_sales_invoice_cancel", "SI-1", "resync"),
+            ("on_sales_order_submit", "SO-1", "resync"),
+            ("on_delivery_note_submit", "DN-1", "resync"),
+        ])
+        for c in self.frappe.db.sql.call_args_list:
+            self.assertEqual(c.args[1]["sales_order"], "SO-1")
+
+    def test_order_update_already_mirrored_is_not_requeued(self):
+        from connector.sync.status_sync import queue_order_updates_for_sales_order
+        self._wire(self._so(magento_order_status="processing"),
+                   dns=[{"name": "DN-1", "docstatus": 1, "modified": _BASE}])
+
+        self.assertEqual(queue_order_updates_for_sales_order("SO-1"), 1)
+        self.assertEqual([c[1] for c in self.calls], ["DN-1"])
+
+    def test_cancelled_order_queues_the_cancel(self):
+        from connector.sync.status_sync import queue_order_updates_for_sales_order
+        self._wire(self._so(docstatus=2, magento_order_status="processing"))
+        queue_order_updates_for_sales_order("SO-1")
+        self.assertEqual(self.calls, [("on_sales_order_cancel", "SO-1", "resync")])
+
+    def test_documents_already_waiting_are_skipped(self):
+        from connector.sync.status_sync import queue_order_updates_for_sales_order
+        self._wire(self._so(), dns=[{"name": "DN-1", "docstatus": 1, "modified": _BASE}],
+                   waiting=[{"details": '{"source_doctype": "Delivery Note", "source_name": "DN-1", "expect_docstatus": 1}'}])
+
+        self.assertEqual(queue_order_updates_for_sales_order("SO-1"), 1)
+        self.assertEqual([c[1] for c in self.calls], ["SO-1"])
+
+    def test_not_a_magento_order_queues_nothing(self):
+        from connector.sync.status_sync import queue_order_updates_for_sales_order
+        for so in (None, self._so(magento_order_id="")):
+            self._wire(so)
+            self.assertEqual(queue_order_updates_for_sales_order("SO-1"), 0)
+        self.assertEqual(self.calls, [])
+
+
 class TestRegistrationAndWrapper(unittest.TestCase):
 
     def test_handlers_registered(self):
