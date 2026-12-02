@@ -182,6 +182,19 @@ class TestSummary(ActionsCase):
         self.assertEqual(summary["down_reason"], "")
 
 
+class TestResyncAction(ActionsCase):
+
+    @patch("connector.sync.status_sync.resync_order_updates", return_value={"total": 3})
+    def test_resync_defaults_to_a_preview(self, mock_resync):
+        self.assertEqual(self.qa.resync_order_updates(7), {"total": 3})
+        mock_resync.assert_called_once_with(7, dry_run=True)
+
+    @patch("connector.sync.status_sync.resync_order_updates", return_value={"total": 3})
+    def test_resync_queues_when_confirmed(self, mock_resync):
+        self.qa.resync_order_updates("7", dry_run="0")
+        mock_resync.assert_called_once_with("7", dry_run=False)
+
+
 class TestGuards(ActionsCase):
 
     def test_queue_actions_require_admin(self):
@@ -191,6 +204,7 @@ class TestGuards(ActionsCase):
             lambda: self.qa.retry_rows(["a"]),
             lambda: self.qa.discard_rows(["a"]),
             lambda: self.qa.get_queue_summary(),
+            lambda: self.qa.resync_order_updates(14),
         ):
             with self.assertRaises(PermissionError):
                 call()

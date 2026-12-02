@@ -364,6 +364,72 @@
         });
     }
 
+    // ── Resync failed order updates ───────────────────────────────────────
+
+    function resync_summary(res) {
+        return __("{0} order updates from the last {1} days: {2} Sales Orders, {3} Delivery Notes, {4} Sales Invoices.",
+            [res.total, res.days, res.sales_orders, res.delivery_notes, res.sales_invoices]);
+    }
+
+    function open_resync_dialog(frm) {
+        var d = new frappe.ui.Dialog({
+            title: __("Resync failed order updates"),
+            fields: [
+                {
+                    fieldname: "days",
+                    fieldtype: "Int",
+                    label: __("How many days back"),
+                    default: 14,
+                    reqd: 1,
+                    description: __("Sales Orders, Delivery Notes and Sales Invoices submitted or cancelled in this window queue their Magento update again. Updates that already reached Magento are skipped; closed orders only get the comment."),
+                },
+                { fieldname: "preview", fieldtype: "HTML" },
+            ],
+            primary_action_label: __("Check"),
+            primary_action: function (values) {
+                frappe.call({
+                    method: "connector.sync.queue_actions.resync_order_updates",
+                    args: { days: values.days, dry_run: 1 },
+                    freeze: true,
+                    freeze_message: __("Looking for order updates…"),
+                    callback: function (r) {
+                        var res = r.message || {};
+                        if (!res.total) {
+                            d.fields_dict.preview.$wrapper.html(
+                                "<p class='text-muted'>" + frappe.utils.escape_html(
+                                    __("Nothing to resync in the last {0} days.", [res.days || values.days])) + "</p>");
+                            return;
+                        }
+                        d.fields_dict.preview.$wrapper.html(
+                            "<p>" + frappe.utils.escape_html(resync_summary(res)) + "</p>");
+                        frappe.confirm(
+                            frappe.utils.escape_html(resync_summary(res)) + "<br>" +
+                                frappe.utils.escape_html(__("Queue them now?")),
+                            function () {
+                                frappe.call({
+                                    method: "connector.sync.queue_actions.resync_order_updates",
+                                    args: { days: values.days, dry_run: 0 },
+                                    freeze: true,
+                                    freeze_message: __("Queuing order updates…"),
+                                    callback: function (q) {
+                                        var done = q.message || {};
+                                        d.hide();
+                                        frappe.show_alert({
+                                            message: __("{0} order updates queued.", [done.total || 0]),
+                                            indicator: "green",
+                                        });
+                                        show_queue_status(frm);
+                                    },
+                                });
+                            }
+                        );
+                    },
+                });
+            },
+        });
+        d.show();
+    }
+
     // ── Product map rebuild (read-only Magento) ───────────────────────────
 
     function format_rebuild_progress_html(prog) {
@@ -1081,6 +1147,10 @@
                     freeze: true,
                     freeze_message: __("Reconciling orders with Magento — this is a safety-net sweep…"),
                 });
+            }, __("Orders"));
+
+            frm.add_custom_button(__("Resync failed order updates"), function () {
+                open_resync_dialog(frm);
             }, __("Orders"));
 
             frm.add_custom_button(__("Reset Order Sync Cursor"), function () {

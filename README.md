@@ -244,6 +244,7 @@ Only one row is kept per item for products, stock and attributes: saving an item
 
 - **Sync now** — checks Magento first. If it still does not answer, nothing changes and you are told why. Otherwise every Retrying, On Hold and Needs Attention change is sent again.
 - **Retry** (select rows) — send those rows again.
+- **Resync failed order updates** (Magento Settings → Orders) — for order updates that failed before the queue existed. Choose how many days back (default 14, up to 365); it shows how many Sales Orders, Delivery Notes and Sales Invoices it found, then queues their updates once you confirm. Updates that already reached Magento are skipped, and an order is only moved to "processing" if Magento still shows it as new or pending — otherwise it just gets the comment.
 - **Discard** (select rows) — remove them. An order update is then gone for good. A product, stock or attribute change comes back at the next catch-up if the item still differs from Magento.
 
 All three are System Manager only.
